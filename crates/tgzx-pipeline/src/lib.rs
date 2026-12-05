@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod recipe;
+pub mod stage;
 
 pub use recipe::{load, Inputs, Recipe};
 
