@@ -9,4 +9,10 @@ name = "tgzx"
 path = "src/main.rs"
 
 [dependencies]
+anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+tgzx-fs = { path = "../crates/tgzx-fs" }
+
+[dev-dependencies]
+tempfile = "3"

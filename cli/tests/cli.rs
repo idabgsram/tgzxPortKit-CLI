@@ -16,3 +16,166 @@ fn unknown_command_is_usage_error() {
     let out = tgzx().arg("nope").output().unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use tgzx_fs::ext4::creator::Ext4Creator;
+use tgzx_fs::lp::{lpmake, LpGroup, LpMakeArgs, LpPartition};
+
+const MIB: u64 = 1 << 20;
+const CTX: &str = "u:object_r:system_file:s0";
+
+fn pattern(len: usize, seed: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i * 7 + seed) % 251) as u8).collect()
+}
+
+/// ext4 image with etc/a.txt, bin/big (`big` bytes) and a symlink.
+fn ext4(path: &Path, size: u64, big: usize) {
+    let mut c = Ext4Creator::new_for_file_count(size, 20).unwrap();
+    let etc = c.create_dir(2, "etc", 0o755, 0, 0, 0, Some(CTX)).unwrap();
+    c.add_file(etc, "a.txt", b"hello\n", 0o644, 0, 0, 0, Some(CTX)).unwrap();
+    let bin = c.create_dir(2, "bin", 0o755, 0, 2000, 0, Some(CTX)).unwrap();
+    c.add_file(bin, "big", &pattern(big, 1), 0o755, 0, 2000, 0, Some(CTX)).unwrap();
+    c.add_symlink(bin, "sh", "big", 0, 2000, 0, Some(CTX)).unwrap();
+    std::fs::write(path, c.finish()).unwrap();
+}
+
+fn super_img(dir: &Path, sparse: bool) -> PathBuf {
+    let mut images = HashMap::new();
+    let mut partitions = Vec::new();
+    for (name, size) in [("system_a", 8 * MIB), ("vendor_a", 8 * MIB), ("product_a", 4 * MIB)] {
+        let p = dir.join(format!("{name}.ext4"));
+        ext4(&p, size, 100_000);
+        images.insert(name.to_string(), p);
+        partitions.push(LpPartition { name: name.into(), readonly: true, size, group: "main_a".into() });
+    }
+    let out = dir.join(if sparse { "super.simg" } else { "super.img" });
+    lpmake(
+        &LpMakeArgs {
+            device_size: 32 * MIB,
+            metadata_size: 65536,
+            metadata_slots: 2,
+            sparse,
+            virtual_ab: false,
+            groups: vec![LpGroup { name: "main_a".into(), max_size: 24 * MIB }],
+            partitions,
+            images,
+        },
+        &out,
+    )
+    .unwrap();
+    out
+}
+
+fn run_ok(args: &[&str]) -> Vec<u8> {
+    let out = tgzx().args(args).output().unwrap();
+    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    out.stdout
+}
+
+fn json(args: &[&str]) -> serde_json::Value {
+    serde_json::from_slice(&run_ok(args)).unwrap()
+}
+
+fn names(v: &serde_json::Value) -> Vec<String> {
+    let mut n: Vec<String> = v["partitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap().to_string())
+        .collect();
+    n.sort();
+    n
+}
+
+#[test]
+fn info_json_super() {
+    let t = tempfile::tempdir().unwrap();
+    let s = super_img(t.path(), false);
+    let v = json(&["utils", "info", s.to_str().unwrap(), "--json"]);
+    assert_eq!(v["type"], "super");
+    assert_eq!(v["sparse"], false);
+    assert_eq!(names(&v), ["product_a", "system_a", "vendor_a"]);
+    assert_eq!(v["partitions"][0]["group"], "main_a");
+}
+
+#[test]
+fn info_sparse_super() {
+    let t = tempfile::tempdir().unwrap();
+    let s = super_img(t.path(), true);
+    let v = json(&["utils", "info", s.to_str().unwrap(), "--json"]);
+    assert_eq!(v["type"], "super");
+    assert_eq!(v["sparse"], true);
+    assert_eq!(names(&v), ["product_a", "system_a", "vendor_a"]);
+}
+
+#[test]
+fn lpunpack_then_convert_then_lpmake_roundtrip() {
+    let t = tempfile::tempdir().unwrap();
+    let s = super_img(t.path(), true);
+    let parts = t.path().join("parts");
+    run_ok(&["utils", "lpunpack", s.to_str().unwrap(), parts.to_str().unwrap()]);
+    let sys = parts.join("system_a.img");
+    let sys_erofs = t.path().join("system_a.erofs");
+    run_ok(&["utils", "convert", sys.to_str().unwrap(), sys_erofs.to_str().unwrap(), "--to", "erofs"]);
+    assert_eq!(json(&["utils", "info", sys_erofs.to_str().unwrap(), "--json"])["type"], "erofs");
+
+    let out = t.path().join("new_super.img");
+    let img = |n: &str, p: &Path| format!("{n}={}", p.display());
+    run_ok(&[
+        "utils", "lpmake",
+        "--device-size", &(32 * MIB).to_string(),
+        "--metadata-size", "65536",
+        "--metadata-slots", "2",
+        "--sparse",
+        "--group", &format!("main_a:{}", 24 * MIB),
+        "--partition", &format!("system_a:readonly:{}:main_a", 8 * MIB),
+        "--partition", &format!("vendor_a:readonly:{}:main_a", 8 * MIB),
+        "--partition", &format!("product_a:readonly:{}:main_a", 4 * MIB),
+        "--image", &img("system_a", &sys_erofs),
+        "--image", &img("vendor_a", &parts.join("vendor_a.img")),
+        "--image", &img("product_a", &parts.join("product_a.img")),
+        "--output", out.to_str().unwrap(),
+    ]);
+    let v = json(&["utils", "info", out.to_str().unwrap(), "--json"]);
+    assert_eq!(v["sparse"], true);
+    assert_eq!(names(&v), ["product_a", "system_a", "vendor_a"]);
+}
+
+#[test]
+fn cat_streams_file() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("a.img");
+    ext4(&p, 16 * MIB, 3 << 20);
+    let got = run_ok(&["utils", "cat", p.to_str().unwrap(), "bin/big"]);
+    assert!(got == pattern(3 << 20, 1));
+    let ls = json(&["utils", "ls", p.to_str().unwrap(), "-R", "--json"]);
+    let paths: Vec<&str> = ls.as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
+    for want in ["etc", "etc/a.txt", "bin", "bin/big", "bin/sh"] {
+        assert!(paths.contains(&want), "{want} missing from {paths:?}");
+    }
+}
+
+#[test]
+fn info_missing_file_exit_1() {
+    let out = tgzx().args(["utils", "info", "/nonexistent/x.img"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!out.stderr.is_empty());
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn convert_ext4_default_size() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("a.ext4");
+    ext4(&src, 16 * MIB, 3 << 20);
+    let ero = t.path().join("a.erofs");
+    run_ok(&["utils", "convert", src.to_str().unwrap(), ero.to_str().unwrap(), "--to", "erofs"]);
+    let back = t.path().join("b.ext4");
+    run_ok(&["utils", "convert", ero.to_str().unwrap(), back.to_str().unwrap(), "--to", "ext4"]);
+    assert_eq!(std::fs::metadata(&back).unwrap().len() % MIB, 0);
+    let v = json(&["utils", "info", back.to_str().unwrap(), "--json"]);
+    assert_eq!(v["type"], "ext4");
+    assert_eq!(run_ok(&["utils", "cat", back.to_str().unwrap(), "etc/a.txt"]), b"hello\n");
+    assert!(run_ok(&["utils", "cat", back.to_str().unwrap(), "bin/big"]) == pattern(3 << 20, 1));
+}

@@ -235,136 +235,6 @@ fn metadata_region(geom_bytes: &[u8], blob: &[u8], args: &LpMakeArgs, data_start
     m
 }
 
-/// Streaming Android-sparse writer: coalesces runs of DONT_CARE / FILL / RAW blocks and
-/// writes each chunk as soon as its run ends (RAW runs are capped at 4 MiB). The chunk
-/// count is patched into the header at the end.
-struct SparseOut<W: Write + std::io::Seek> {
-    out: W,
-    bs: usize,
-    chunks: u32,
-    blocks: u64,
-    run: Run,
-    raw: Vec<u8>,
-}
-
-#[derive(PartialEq, Clone, Copy)]
-enum Run {
-    None,
-    DontCare(u32),
-    Fill(u32, u32),
-    Raw,
-}
-
-const RAW_RUN_MAX: usize = 4 << 20;
-
-impl<W: Write + std::io::Seek> SparseOut<W> {
-    fn new(mut out: W, bs: u32, total_blocks: u32) -> FsResult<Self> {
-        write_sparse_header(&mut out, bs, total_blocks, 0)?;
-        Ok(Self { out, bs: bs as usize, chunks: 0, blocks: 0, run: Run::None, raw: Vec::new() })
-    }
-
-    fn flush_run(&mut self) -> FsResult<()> {
-        let (ctype, nblk, payload): (u16, u32, Option<Vec<u8>>) = match self.run {
-            Run::None => return Ok(()),
-            Run::DontCare(n) => (0xCAC3, n, None),
-            Run::Fill(v, n) => (0xCAC2, n, Some(v.to_le_bytes().to_vec())),
-            Run::Raw => ((0xCAC1), (self.raw.len() / self.bs) as u32, None),
-        };
-        let data_len = match (&payload, ctype) {
-            (Some(p), _) => p.len(),
-            (None, 0xCAC1) => self.raw.len(),
-            _ => 0,
-        };
-        self.out.write_all(&ctype.to_le_bytes())?;
-        self.out.write_all(&0u16.to_le_bytes())?;
-        self.out.write_all(&nblk.to_le_bytes())?;
-        self.out.write_all(&(12 + data_len as u32).to_le_bytes())?;
-        if let Some(p) = payload {
-            self.out.write_all(&p)?;
-        } else if ctype == 0xCAC1 {
-            self.out.write_all(&self.raw)?;
-            self.raw.clear();
-        }
-        self.chunks += 1;
-        self.blocks += nblk as u64;
-        self.run = Run::None;
-        Ok(())
-    }
-
-    fn dont_care(&mut self, n: u32) -> FsResult<()> {
-        if n == 0 {
-            return Ok(());
-        }
-        if let Run::DontCare(c) = self.run {
-            self.run = Run::DontCare(c + n);
-            return Ok(());
-        }
-        self.flush_run()?;
-        self.run = Run::DontCare(n);
-        Ok(())
-    }
-
-    fn fill(&mut self, v: u32, n: u32) -> FsResult<()> {
-        if n == 0 {
-            return Ok(());
-        }
-        if let Run::Fill(w, c) = self.run {
-            if w == v {
-                self.run = Run::Fill(v, c + n);
-                return Ok(());
-            }
-        }
-        self.flush_run()?;
-        self.run = Run::Fill(v, n);
-        Ok(())
-    }
-
-    /// One block of data; `zero_is_dont_care` maps all-zero blocks to DONT_CARE.
-    fn block(&mut self, b: &[u8], zero_is_dont_care: bool) -> FsResult<()> {
-        let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        let uniform = b.chunks_exact(4).all(|w| w == &b[0..4]);
-        if uniform && v == 0 && zero_is_dont_care {
-            return self.dont_care(1);
-        }
-        if uniform {
-            return self.fill(v, 1);
-        }
-        if self.run != Run::Raw || self.raw.len() >= RAW_RUN_MAX {
-            self.flush_run()?;
-            self.run = Run::Raw;
-        }
-        self.raw.extend_from_slice(b);
-        Ok(())
-    }
-
-    fn finish(mut self, total_blocks: u32) -> FsResult<()> {
-        self.flush_run()?;
-        if self.blocks != total_blocks as u64 {
-            return Err(FsError::InvalidFormat(format!(
-                "sparse writer produced {} blocks, expected {total_blocks}", self.blocks
-            )));
-        }
-        self.out.seek(std::io::SeekFrom::Start(20))?;
-        self.out.write_all(&self.chunks.to_le_bytes())?;
-        self.out.flush()?;
-        Ok(())
-    }
-}
-
-/// Write the sparse file header to the output.
-fn write_sparse_header(out: &mut impl Write, block_size: u32, total_blocks: u32, total_chunks: u32) -> FsResult<()> {
-    out.write_all(&0xED26FF3Au32.to_le_bytes())?; // magic
-    out.write_all(&1u16.to_le_bytes())?;           // major_version
-    out.write_all(&0u16.to_le_bytes())?;           // minor_version
-    out.write_all(&28u16.to_le_bytes())?;          // file_hdr_sz
-    out.write_all(&12u16.to_le_bytes())?;          // chunk_hdr_sz
-    out.write_all(&block_size.to_le_bytes())?;
-    out.write_all(&total_blocks.to_le_bytes())?;
-    out.write_all(&total_chunks.to_le_bytes())?;
-    out.write_all(&0u32.to_le_bytes())?;           // image_checksum (0 = not computed)
-    Ok(())
-}
-
 fn write_sparse_super(
     output: &Path,
     _geom: &LpMetadataGeometry,
@@ -378,7 +248,7 @@ fn write_sparse_super(
     use std::io::BufWriter;
     const BS: u64 = 4096;
     let total_blocks = (args.device_size / BS) as u32;
-    let mut sp = SparseOut::new(BufWriter::with_capacity(4 << 20, std::fs::File::create(output)?), BS as u32, total_blocks)?;
+    let mut sp = crate::sparse::SparseWriter::new(BufWriter::with_capacity(4 << 20, std::fs::File::create(output)?), BS as u32, total_blocks)?;
 
     // Metadata region: zero blocks may be DONT_CARE.
     let meta = metadata_region(geom_bytes, blob, args, data_start);
@@ -389,7 +259,7 @@ fn write_sparse_super(
     }
 
     // Partitions are laid out back to back from data_start.
-    let mut buf = vec![0u8; RAW_RUN_MAX];
+    let mut buf = vec![0u8; 4 << 20];
     for p in partitions {
         let extent_blocks: u64 = (0..p.num_extents)
             .filter_map(|i| extents.get((p.first_extent_index + i) as usize))

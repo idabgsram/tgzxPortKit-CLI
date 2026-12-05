@@ -38,78 +38,11 @@
 /// - Same 4-byte value → FILL chunk  (if block size is a multiple of 4 and all
 ///   4-byte words in the block are identical)
 /// - Everything else  → accumulated into a RAW chunk
-use std::io::{Read, Write, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use crate::error::{FsError, FsResult};
 
 /// Sparse image magic (little-endian in the file)
-const SPARSE_MAGIC: u32 = 0xED26FF3A;
-const CHUNK_RAW: u16 = 0xCAC1;
-const CHUNK_FILL: u16 = 0xCAC2;
-const CHUNK_DONT_CARE: u16 = 0xCAC3;
-const FILE_HDR_SZ: u16 = 28;
-const CHUNK_HDR_SZ: u16 = 12;
-
-#[derive(Debug, Clone)]
-enum ChunkKind {
-    DontCare,
-    Fill(u32),
-    Raw(Vec<u8>), // all raw blocks concatenated
-}
-
-#[derive(Debug)]
-struct Chunk {
-    kind: ChunkKind,
-    /// Number of output blocks this chunk covers.
-    block_count: u32,
-}
-
-/// Classify a block of `block_size` bytes.
-fn classify_block(block: &[u8]) -> ChunkKind {
-    debug_assert_eq!(block.len() % 4, 0);
-
-    // Check all-zero (DONT_CARE)
-    if block.iter().all(|&b| b == 0) {
-        return ChunkKind::DontCare;
-    }
-
-    // Check for FILL: every 4-byte word is the same value
-    let word = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
-    let is_fill = block.chunks_exact(4).all(|w| {
-        u32::from_le_bytes([w[0], w[1], w[2], w[3]]) == word
-    });
-    if is_fill {
-        return ChunkKind::Fill(word);
-    }
-
-    ChunkKind::Raw(block.to_vec())
-}
-
-/// Merge a newly classified block into the running list of chunks, coalescing
-/// adjacent same-kind chunks where possible.
-fn push_block(chunks: &mut Vec<Chunk>, kind: ChunkKind) {
-    if let Some(last) = chunks.last_mut() {
-        match (&mut last.kind, &kind) {
-            (ChunkKind::DontCare, ChunkKind::DontCare) => {
-                last.block_count += 1;
-                return;
-            }
-            (ChunkKind::Fill(v1), ChunkKind::Fill(v2)) if *v1 == *v2 => {
-                last.block_count += 1;
-                return;
-            }
-            (ChunkKind::Raw(ref mut data), ChunkKind::Raw(ref new_data)) => {
-                data.extend_from_slice(new_data);
-                last.block_count += 1;
-                return;
-            }
-            _ => {}
-        }
-    }
-    let block_count = 1u32;
-    chunks.push(Chunk { kind, block_count });
-}
-
 /// Convert a raw image file to an Android sparse image.
 ///
 /// `block_size` must be a multiple of 4 and is typically 4096.
@@ -125,73 +58,28 @@ pub fn img2simg(raw_input: &Path, sparse_output: &Path, block_size: u32) -> FsRe
     let file_size = src.seek(SeekFrom::End(0)).map_err(FsError::Io)?;
     src.seek(SeekFrom::Start(0)).map_err(FsError::Io)?;
 
-    let bs = block_size as u64;
-    let total_blocks = (file_size + bs - 1) / bs;
-
-    // Read and classify all blocks
-    let mut chunks: Vec<Chunk> = Vec::new();
-    let mut buf = vec![0u8; block_size as usize];
-
-    for _ in 0..total_blocks {
-        let n = src.read(&mut buf).map_err(FsError::Io)?;
-        if n == 0 {
-            break;
-        }
-        // Zero-pad partial last block
-        if n < block_size as usize {
-            buf[n..].fill(0);
-        }
-        let kind = classify_block(&buf[..block_size as usize]);
-        push_block(&mut chunks, kind);
+    let bs = block_size as usize;
+    let total_blocks = file_size.div_ceil(block_size as u64);
+    if total_blocks > u32::MAX as u64 {
+        return Err(FsError::InvalidFormat("image too large for a sparse file".into()));
     }
+    let out = std::io::BufWriter::with_capacity(4 << 20, std::fs::File::create(sparse_output)?);
+    let mut sp = crate::sparse::SparseWriter::new(out, block_size, total_blocks as u32)?;
 
-    let total_chunks = chunks.len() as u32;
-
-    // Write sparse file
-    let mut out = std::fs::File::create(sparse_output).map_err(FsError::Io)?;
-
-    // File header
-    out.write_all(&SPARSE_MAGIC.to_le_bytes()).map_err(FsError::Io)?;
-    out.write_all(&1u16.to_le_bytes()).map_err(FsError::Io)?; // major_version
-    out.write_all(&0u16.to_le_bytes()).map_err(FsError::Io)?; // minor_version
-    out.write_all(&FILE_HDR_SZ.to_le_bytes()).map_err(FsError::Io)?;
-    out.write_all(&CHUNK_HDR_SZ.to_le_bytes()).map_err(FsError::Io)?;
-    out.write_all(&block_size.to_le_bytes()).map_err(FsError::Io)?;
-    out.write_all(&(total_blocks as u32).to_le_bytes()).map_err(FsError::Io)?;
-    out.write_all(&total_chunks.to_le_bytes()).map_err(FsError::Io)?;
-    out.write_all(&0u32.to_le_bytes()).map_err(FsError::Io)?; // image_checksum
-
-    // Chunk records
-    for chunk in &chunks {
-        match &chunk.kind {
-            ChunkKind::DontCare => {
-                let total_sz: u32 = CHUNK_HDR_SZ as u32; // no data
-                out.write_all(&CHUNK_DONT_CARE.to_le_bytes()).map_err(FsError::Io)?;
-                out.write_all(&0u16.to_le_bytes()).map_err(FsError::Io)?; // reserved
-                out.write_all(&chunk.block_count.to_le_bytes()).map_err(FsError::Io)?;
-                out.write_all(&total_sz.to_le_bytes()).map_err(FsError::Io)?;
-            }
-            ChunkKind::Fill(value) => {
-                let total_sz: u32 = CHUNK_HDR_SZ as u32 + 4;
-                out.write_all(&CHUNK_FILL.to_le_bytes()).map_err(FsError::Io)?;
-                out.write_all(&0u16.to_le_bytes()).map_err(FsError::Io)?;
-                out.write_all(&chunk.block_count.to_le_bytes()).map_err(FsError::Io)?;
-                out.write_all(&total_sz.to_le_bytes()).map_err(FsError::Io)?;
-                out.write_all(&value.to_le_bytes()).map_err(FsError::Io)?;
-            }
-            ChunkKind::Raw(data) => {
-                let total_sz: u32 = CHUNK_HDR_SZ as u32 + data.len() as u32;
-                out.write_all(&CHUNK_RAW.to_le_bytes()).map_err(FsError::Io)?;
-                out.write_all(&0u16.to_le_bytes()).map_err(FsError::Io)?;
-                out.write_all(&chunk.block_count.to_le_bytes()).map_err(FsError::Io)?;
-                out.write_all(&total_sz.to_le_bytes()).map_err(FsError::Io)?;
-                out.write_all(data).map_err(FsError::Io)?;
-            }
+    // Stream 4 MiB at a time; zero blocks become DONT_CARE, uniform blocks FILL.
+    let mut buf = vec![0u8; (4 << 20) / bs * bs];
+    let mut left = file_size;
+    while left > 0 {
+        let n = (left as usize).min(buf.len());
+        src.read_exact(&mut buf[..n]).map_err(FsError::Io)?;
+        let padded = n.div_ceil(bs) * bs;
+        buf[n..padded].fill(0);
+        for b in buf[..padded].chunks(bs) {
+            sp.block(b, true)?;
         }
+        left -= n as u64;
     }
-
-    out.flush().map_err(FsError::Io)?;
-    Ok(())
+    sp.finish(total_blocks as u32)
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
@@ -245,7 +133,7 @@ mod tests {
         let sparse_bytes = std::fs::read(&sparse_path).unwrap();
         assert!(sparse_bytes.len() >= 4);
         let magic = u32::from_le_bytes(sparse_bytes[0..4].try_into().unwrap());
-        assert_eq!(magic, SPARSE_MAGIC, "sparse file should have correct magic");
+        assert_eq!(magic, crate::sparse::SPARSE_MAGIC, "sparse file should have correct magic");
 
         // simg2img (unsparse) using existing crate
         unsparse(&sparse_path, &recovered_path).expect("unsparse should succeed");
@@ -292,26 +180,6 @@ mod tests {
 
         let _ = std::fs::remove_file(&raw_path);
         let _ = std::fs::remove_file(&sparse_path);
-    }
-
-    #[test]
-    fn test_classify_block_zero() {
-        let block = vec![0u8; 4096];
-        matches!(classify_block(&block), ChunkKind::DontCare);
-    }
-
-    #[test]
-    fn test_classify_block_fill() {
-        let mut block = vec![0u8; 4096];
-        block.chunks_exact_mut(4).for_each(|w| {
-            w[0] = 0xAB; w[1] = 0xCD; w[2] = 0xEF; w[3] = 0x01;
-        });
-        let kind = classify_block(&block);
-        if let ChunkKind::Fill(v) = kind {
-            assert_eq!(v, u32::from_le_bytes([0xAB, 0xCD, 0xEF, 0x01]));
-        } else {
-            panic!("Expected Fill, got {:?}", kind);
-        }
     }
 
     #[test]

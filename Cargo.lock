@@ -1275,7 +1275,11 @@ dependencies = [
 name = "tgzx-cli"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "clap 4.6.10",
+ "serde_json",
+ "tempfile",
+ "tgzx-fs",
 ]
 
 [[package]]
