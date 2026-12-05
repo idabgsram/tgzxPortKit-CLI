@@ -112,6 +112,17 @@ impl Ext4Image {
         read_file_data(self.data.as_slice(), &inode, self.superblock.block_size)
     }
 
+    /// Streams the file's content into `out`; returns bytes written. Holes are written as zeros.
+    pub fn read_file_to(&self, ino: u32, out: &mut dyn std::io::Write) -> FsResult<u64> {
+        let inode = self.read_inode(ino)?;
+        extent::read_file_data_to(self.data.as_slice(), &inode, self.superblock.block_size, out)
+    }
+
+    /// Size in bytes of the file `ino`.
+    pub fn file_size(&self, ino: u32) -> FsResult<u64> {
+        Ok(self.read_inode(ino)?.size)
+    }
+
     /// Read xattrs for an inode
     pub fn read_xattrs(&self, ino: u32) -> FsResult<xattr::XattrMap> {
         let inode = self.read_inode(ino)?;
@@ -277,7 +288,9 @@ impl Ext4Image {
         creator: &mut creator::Ext4Creator,
         node: &FileNode,
     ) -> FsResult<()> {
-        let reader = |ino: u32| -> FsResult<Vec<u8>> { self.read_file(ino) };
+        let reader = |ino: u32, out: &mut dyn std::io::Write| -> FsResult<u64> {
+            self.read_file_to(ino, out)
+        };
         creator.copy_tree_from(node, types::ROOT_INODE, &reader)
     }
 

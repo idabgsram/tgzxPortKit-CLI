@@ -621,121 +621,133 @@ impl Ext4Creator {
         mtime: u32,
         selinux: Option<&str>,
     ) -> FsResult<u32> {
+        self.add_file_sink(
+            parent_ino, name, content.len() as u64,
+            &mut |w| { w.write_all(content)?; Ok(content.len() as u64) },
+            mode, uid, gid, mtime, selinux,
+        )
+    }
+
+    /// Like [`add_file`](Self::add_file), content from a reader of exactly `size` bytes.
+    /// If the reader ends early the file is not added and its blocks/inode are released.
+    pub fn add_file_from_reader(
+        &mut self,
+        parent_ino: u32,
+        name: &str,
+        size: u64,
+        content: &mut dyn std::io::Read,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        mtime: u32,
+        selinux: Option<&str>,
+    ) -> FsResult<u32> {
+        self.add_file_sink(
+            parent_ino, name, size,
+            &mut |w| Ok(std::io::copy(&mut std::io::Read::take(&mut *content, size), w)?),
+            mode, uid, gid, mtime, selinux,
+        )
+    }
+
+    /// Shared body of the add_file variants: allocates the data blocks for `size` bytes,
+    /// lets `produce` write the content straight into them, then writes inode, extents,
+    /// SELinux label and directory entry. `produce` must write exactly `size` bytes.
+    fn add_file_sink(
+        &mut self,
+        parent_ino: u32,
+        name: &str,
+        size: u64,
+        produce: &mut dyn FnMut(&mut dyn std::io::Write) -> FsResult<u64>,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        mtime: u32,
+        selinux: Option<&str>,
+    ) -> FsResult<u32> {
         let ino = self.allocate_inode()?;
-
         let file_mode = S_IFREG | (mode & 0o7777);
-        let size = content.len() as u64;
+        let bs = self.block_size as u64;
 
-        if size == 0 {
-            // Empty file: no blocks needed
+        // 1. Allocate data blocks: one run if possible, otherwise chunks
+        //    (u16 extent length, contiguous within a block group).
+        let blocks_needed = ((size + bs - 1) / bs) as u32;
+        let max_chunk = self.blocks_per_group.min(32767);
+        let mut chunks: Vec<(u64, u32)> = Vec::new();
+        let mut alloc_err = None;
+        if blocks_needed > 0 && blocks_needed <= max_chunk {
+            if let Ok(b) = self.allocate_blocks(blocks_needed) {
+                chunks.push((b, blocks_needed));
+            }
+        }
+        if chunks.is_empty() {
+            let mut remaining = blocks_needed;
+            while remaining > 0 {
+                match self.allocate_blocks_best_effort(remaining.min(max_chunk)) {
+                    Ok((b, n)) => {
+                        chunks.push((b, n));
+                        remaining -= n;
+                    }
+                    Err(e) => {
+                        alloc_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. Fill them.
+        let filled = match alloc_err {
+            Some(e) => Err(e),
+            None => {
+                let mut w = ChunkWriter { data: &mut self.data, chunks: &chunks, bs, pos: 0, size };
+                match produce(&mut w) {
+                    Ok(_) if w.pos == size => Ok(()),
+                    Ok(_) => Err(FsError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("{name}: content ended after {} of {size} bytes", w.pos),
+                    ))),
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        if let Err(e) = filled {
+            for &(b, n) in &chunks {
+                let _ = self.free_blocks(b, n);
+            }
+            let _ = self.free_inode(ino);
+            return Err(e);
+        }
+
+        // Zero the tail of the last block (blocks may be reused).
+        if let Some(&(b, n)) = chunks.last() {
+            let last_end = ((b + n as u64) * bs) as usize;
+            let used_in_last = (size % bs) as usize;
+            if used_in_last != 0 {
+                self.data[last_end - (bs as usize - used_in_last)..last_end].fill(0);
+            }
+        }
+
+        // 3. Inode and extents.
+        if chunks.is_empty() {
             self.write_inode(ino, file_mode, uid, gid, size, mtime, 0, 1, None)?;
         } else {
-            let blocks_needed =
-                ((size + self.block_size as u64 - 1) / self.block_size as u64) as u32;
-
-            // Maximum blocks per single allocation: limited by u16 extent length
-            // (32768 = max uninit, but we use max 32767 for initialized extents)
-            // and by block group size (contiguous within a group).
-            let max_chunk = self.blocks_per_group.min(32767);
-
-            // Try single allocation first (fast path for small files)
-            if blocks_needed <= max_chunk {
-                if let Ok(first_block) = self.allocate_blocks(blocks_needed) {
-                    let offset = first_block as usize * self.block_size as usize;
-                    let end = offset + content.len();
-                    if end > self.data.len() {
-                        return Err(FsError::OutOfBounds {
-                            offset: end as u64,
-                            size: self.data.len() as u64,
-                        });
-                    }
-                    self.data[offset..end].copy_from_slice(content);
-                    let block_end = offset + blocks_needed as usize * self.block_size as usize;
-                    if end < block_end {
-                        for b in &mut self.data[end..block_end] {
-                            *b = 0;
-                        }
-                    }
-                    self.write_inode(
-                        ino, file_mode, uid, gid, size, mtime,
-                        EXT4_EXTENTS_FL, 1,
-                        Some((first_block, blocks_needed as u16)),
-                    )?;
-
-                    if let Some(ctx) = selinux {
-                        self.write_inline_selinux(ino, ctx)?;
-                    }
-                    self.add_dir_entry(parent_ino, name, ino, FT_REG_FILE)?;
-                    return Ok(ino);
-                }
-                // Fall through to chunked allocation if single alloc fails
-            }
-
-            // Chunked allocation: allocate in pieces and build extent tree
-            let mut remaining = blocks_needed;
-            let mut content_offset: usize = 0;
-            let mut first_chunk = true;
-
-            while remaining > 0 {
-                let chunk = remaining.min(max_chunk);
-
-                // Try progressively smaller chunks if allocation fails
-                let (block, allocated) = self.allocate_blocks_best_effort(chunk)?;
-
-                let byte_offset = block as usize * self.block_size as usize;
-                let content_end = (content_offset + allocated as usize * self.block_size as usize)
-                    .min(content.len());
-                let bytes_to_copy = content_end - content_offset;
-
-                if byte_offset + bytes_to_copy > self.data.len() {
-                    return Err(FsError::OutOfBounds {
-                        offset: (byte_offset + bytes_to_copy) as u64,
-                        size: self.data.len() as u64,
-                    });
-                }
-
-                self.data[byte_offset..byte_offset + bytes_to_copy]
-                    .copy_from_slice(&content[content_offset..content_offset + bytes_to_copy]);
-
-                // Zero remainder of last block in this chunk
-                let chunk_byte_end = byte_offset + allocated as usize * self.block_size as usize;
-                if byte_offset + bytes_to_copy < chunk_byte_end {
-                    for b in &mut self.data[byte_offset + bytes_to_copy..chunk_byte_end] {
-                        *b = 0;
-                    }
-                }
-
-                let data_sectors = allocated * (self.block_size / 512);
-
-                if first_chunk {
-                    // Write inode with first extent
-                    self.write_inode(
-                        ino, file_mode, uid, gid, size, mtime,
-                        EXT4_EXTENTS_FL, 1,
-                        Some((block, allocated as u16)),
-                    )?;
-                    first_chunk = false;
-                } else {
-                    // Add additional extent (may allocate tree blocks internally,
-                    // which updates i_blocks for the tree block(s))
-                    let logical = (content_offset as u64 / self.block_size as u64) as u32;
-                    self.add_extent_to_inode_at(ino, block, allocated as u16, logical)?;
-                    // Add data block sectors to i_blocks (preserving any tree block
-                    // sectors that add_extent_to_inode_at may have added)
-                    let inode_off = self.inode_offset(ino)?;
-                    let current_blocks = le_u32(&self.data, inode_off + 0x1C);
-                    write_u32(&mut self.data, inode_off + 0x1C, current_blocks + data_sectors);
-                }
-
-                content_offset += allocated as usize * self.block_size as usize;
-                remaining -= allocated;
+            let (b0, n0) = chunks[0];
+            self.write_inode(ino, file_mode, uid, gid, size, mtime, EXT4_EXTENTS_FL, 1,
+                Some((b0, n0 as u16)))?;
+            let mut logical = n0;
+            for &(b, n) in &chunks[1..] {
+                // May allocate extent tree blocks (which update i_blocks itself).
+                self.add_extent_to_inode_at(ino, b, n as u16, logical)?;
+                let inode_off = self.inode_offset(ino)?;
+                let current_blocks = le_u32(&self.data, inode_off + 0x1C);
+                write_u32(&mut self.data, inode_off + 0x1C, current_blocks + n * (self.block_size / 512));
+                logical += n;
             }
         }
 
         if let Some(ctx) = selinux {
             self.write_inline_selinux(ino, ctx)?;
         }
-
         self.add_dir_entry(parent_ino, name, ino, FT_REG_FILE)?;
         Ok(ino)
     }
@@ -1180,15 +1192,12 @@ impl Ext4Creator {
 
     /// Copy an entire file tree from a source Ext4Image (via its FileNode tree).
     /// `source_reader` is a closure that reads file content given an inode number.
-    pub fn copy_tree_from<F>(
+    pub fn copy_tree_from(
         &mut self,
         node: &FileNode,
         parent_ino: u32,
-        source_reader: &F,
-    ) -> FsResult<()>
-    where
-        F: Fn(u32) -> FsResult<Vec<u8>>,
-    {
+        source_reader: &dyn Fn(u32, &mut dyn std::io::Write) -> FsResult<u64>,
+    ) -> FsResult<()> {
         // Set attributes on parent_ino from the source node
         // (mode, uid, gid, mtime, SELinux) — especially important for root inode
         self.set_inode_mode(parent_ino, node.mode)?;
@@ -1234,11 +1243,11 @@ impl Ext4Creator {
                     )?;
                 }
                 S_IFREG => {
-                    let content = source_reader(child_ino_src)?;
-                    self.add_file(
+                    self.add_file_sink(
                         parent_ino,
                         &child.name,
-                        &content,
+                        child.size,
+                        &mut |w| source_reader(child_ino_src, w),
                         perm,
                         child.uid,
                         child.gid,
@@ -3071,5 +3080,41 @@ mod tests {
         assert_eq!(Ext4Creator::find_free_bits(&data, offset, 32, 7), Some(0));
         // 8 consecutive would need to skip bits 7,8 => starts at 9
         assert_eq!(Ext4Creator::find_free_bits(&data, offset, 32, 8), Some(9));
+    }
+}
+
+/// Sequential writer over the allocated block runs of a file being added.
+struct ChunkWriter<'a> {
+    data: &'a mut [u8],
+    chunks: &'a [(u64, u32)],
+    bs: u64,
+    pos: u64,
+    size: u64,
+}
+
+impl std::io::Write for ChunkWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.pos >= self.size || buf.is_empty() {
+            return Ok(0); // more than `size` bytes: write_all reports WriteZero
+        }
+        // Locate the chunk holding `pos`.
+        let mut logical = 0u64;
+        for &(b, n) in self.chunks {
+            let len = n as u64 * self.bs;
+            if self.pos < logical + len {
+                let within = self.pos - logical;
+                let k = (len - within).min(self.size - self.pos).min(buf.len() as u64) as usize;
+                let off = (b * self.bs + within) as usize;
+                self.data[off..off + k].copy_from_slice(&buf[..k]);
+                self.pos += k as u64;
+                return Ok(k);
+            }
+            logical += len;
+        }
+        Ok(0)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }

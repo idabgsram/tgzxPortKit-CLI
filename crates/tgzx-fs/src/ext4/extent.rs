@@ -95,57 +95,77 @@ fn read_extent_node(
 
 /// Read all data blocks of a file, returned as contiguous bytes
 pub fn read_file_data(image: &[u8], inode: &Inode, block_size: u32) -> FsResult<Vec<u8>> {
-    if inode.size == 0 {
-        return Ok(Vec::new());
+    let mut out = Vec::with_capacity(inode.size as usize);
+    read_file_data_to(image, inode, block_size, &mut out)?;
+    Ok(out)
+}
+
+/// Stream a file's data into `out` straight from the image; holes are written as zeros.
+/// Returns the number of bytes written (the file size).
+pub fn read_file_data_to(
+    image: &[u8],
+    inode: &Inode,
+    block_size: u32,
+    out: &mut dyn std::io::Write,
+) -> FsResult<u64> {
+    let file_size = inode.size;
+    if file_size == 0 {
+        return Ok(0);
     }
 
     // Inline symlinks: data is in i_block (only if NOT using extents)
-    if inode.is_symlink() && inode.size <= 60 && !inode.uses_extents() {
-        return Ok(inode.block_data[..inode.size as usize].to_vec());
+    if inode.is_symlink() && file_size <= 60 && !inode.uses_extents() {
+        out.write_all(&inode.block_data[..file_size as usize])?;
+        return Ok(file_size);
     }
 
     let mut extents = read_extents(image, inode, block_size)?;
     extents.sort_by_key(|e| e.logical_block);
-    let file_size = inode.size as usize;
-    let bs = block_size as usize;
-    let mut result = Vec::with_capacity(file_size);
-    let mut logical_pos: u64 = 0; // current logical block position
+    let bs = block_size as u64;
+    let mut written: u64 = 0;
 
     for extent in &extents {
-        // Fill gap before this extent with zeros (sparse region)
-        if extent.logical_block as u64 > logical_pos {
-            let gap_blocks = extent.logical_block as u64 - logical_pos;
-            let gap_bytes = (gap_blocks as usize * bs).min(file_size.saturating_sub(result.len()));
-            result.resize(result.len() + gap_bytes, 0);
+        if written >= file_size {
+            break;
         }
-
-        if result.len() >= file_size {
+        // Hole before this extent
+        let start = extent.logical_block as u64 * bs;
+        if start > written {
+            let gap = start.min(file_size) - written;
+            write_zeros(out, gap)?;
+            written += gap;
+        }
+        if written >= file_size {
             break;
         }
 
-        let phys_offset = extent.physical_block as usize * bs;
-        let extent_bytes = extent.len as usize * bs;
-
-        if phys_offset + extent_bytes > image.len() {
-            return Err(FsError::OutOfBounds {
-                offset: phys_offset as u64,
-                size: image.len() as u64,
-            });
+        let phys_offset = extent.physical_block * bs;
+        let extent_bytes = extent.len as u64 * bs;
+        if phys_offset + extent_bytes > image.len() as u64 {
+            return Err(FsError::OutOfBounds { offset: phys_offset, size: image.len() as u64 });
         }
-
-        let remaining = file_size.saturating_sub(result.len());
-        let to_copy = remaining.min(extent_bytes);
-        result.extend_from_slice(&image[phys_offset..phys_offset + to_copy]);
-
-        logical_pos = extent.logical_block as u64 + extent.len as u64;
-
-        if result.len() >= file_size {
-            break;
-        }
+        let to_copy = (file_size - written).min(extent_bytes);
+        let p = phys_offset as usize;
+        out.write_all(&image[p..p + to_copy as usize])?;
+        written += to_copy;
     }
 
-    result.truncate(file_size);
-    Ok(result)
+    // Trailing hole
+    if written < file_size {
+        write_zeros(out, file_size - written)?;
+        written = file_size;
+    }
+    Ok(written)
+}
+
+fn write_zeros(out: &mut dyn std::io::Write, mut n: u64) -> FsResult<()> {
+    const Z: [u8; 65536] = [0u8; 65536];
+    while n > 0 {
+        let k = n.min(Z.len() as u64) as usize;
+        out.write_all(&Z[..k])?;
+        n -= k as u64;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
