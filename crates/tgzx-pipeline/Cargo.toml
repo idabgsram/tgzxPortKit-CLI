@@ -10,6 +10,7 @@ tgzx-workspace = { path = "../tgzx-workspace" }
 tgzx-sh = { path = "../tgzx-sh" }
 thiserror = "2"
 brotli = "7"
+lz4_flex = "0.11"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]

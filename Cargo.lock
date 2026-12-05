@@ -2604,6 +2604,7 @@ name = "tgzx-pipeline"
 version = "0.1.0"
 dependencies = [
  "brotli",
+ "lz4_flex",
  "tempfile",
  "tgzx-fs",
  "tgzx-sh",

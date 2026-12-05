@@ -10,6 +10,7 @@ use tgzx_fs::lp::{lpunpack_partition, open_super_img, LpMetadata};
 use tgzx_fs::{FileNode, FileSource};
 
 use crate::config::{is_true, list, parse_config, read_config};
+use crate::firmware::{self, Kind};
 use crate::{io, PError, PResult};
 
 pub type Config = BTreeMap<String, String>;
@@ -180,20 +181,88 @@ pub fn load(resources: &Path, rom: &str, device: &str, build_type: &str, inputs_
 }
 
 /// Finds `images/<p><suffix>.img|.ext` in a recipe dir, else takes `<p><suffix>` out of the
-/// recipe's super image.
+/// recipe's image file (`SOURCE_IMAGE_FILE` / `DEVICE_IMAGE_FILE`): a super image, a zip
+/// or tar (Samsung AP `.tar.md5`, lz4 members) holding partition images, a super image,
+/// a `payload.bin` or an AP tar, or a `payload.bin`. With no image file, `images/payload.bin`
+/// is used like the old engine did. Everything taken out is cached under `out`.
 struct Finder {
     images: PathBuf,
     super_file: Option<PathBuf>,
     suffix: &'static str,
     out: PathBuf,
     meta: Option<LpMetadata>,
+    resolved: bool,
+    /// An archive holding partition images, with its member names.
+    archive: Option<(PathBuf, Vec<String>)>,
+    payload: Option<PathBuf>,
 }
 
 impl Finder {
     fn new(dir: &Path, super_file: Option<&str>, suffix: &'static str, out: &Path) -> Self {
         let images = dir.join("images");
         let super_file = super_file.filter(|s| !s.is_empty()).map(|s| images.join(s));
-        Finder { images, super_file, suffix, out: out.to_path_buf(), meta: None }
+        Finder { images, super_file, suffix, out: out.to_path_buf(), meta: None, resolved: false, archive: None, payload: None }
+    }
+
+    /// Runs `make` to produce `dst` from `src` unless `dst` already came from this `src`.
+    fn cached(&self, dst: &Path, src: &Path, make: impl FnOnce(&Path) -> PResult<()>) -> PResult<PathBuf> {
+        let stamp_file = PathBuf::from(format!("{}.from", dst.display()));
+        let stamp = super_stamp(src)?;
+        if dst.is_file() && std::fs::read_to_string(&stamp_file).is_ok_and(|s| s == stamp) {
+            return Ok(dst.to_path_buf());
+        }
+        let _ = std::fs::remove_file(&stamp_file);
+        io(&self.out, std::fs::create_dir_all(&self.out))?;
+        make(dst)?;
+        io(&stamp_file, std::fs::write(&stamp_file, &stamp))?;
+        Ok(dst.to_path_buf())
+    }
+
+    /// Looks inside the image file once: what it is and where partitions come from.
+    fn resolve(&mut self) -> PResult<()> {
+        if self.resolved {
+            return Ok(());
+        }
+        self.resolved = true;
+        match self.super_file.take().filter(|s| s.is_file()) {
+            Some(f) => self.open(f, 0),
+            None => {
+                let p = self.images.join("payload.bin");
+                if p.is_file() {
+                    self.payload = Some(p);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn open(&mut self, f: PathBuf, depth: u32) -> PResult<()> {
+        match firmware::kind(&f)? {
+            Kind::Payload => self.payload = Some(f),
+            Kind::Lz4 => {
+                let name = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
+                let dst = self.cached(&self.out.join(&name), &f, |d| firmware::unlz4(&f, d))?;
+                return self.open(dst, depth + 1);
+            }
+            Kind::Zip | Kind::Tar => {
+                let names = firmware::members(&f)?;
+                let inner = firmware::find_member(&names, "super.img")
+                    .map(|m| (m.clone(), "super.img"))
+                    .or_else(|| firmware::find_member(&names, "payload.bin").map(|m| (m.clone(), "payload.bin")))
+                    .or_else(|| (depth < 2).then(|| firmware::find_ap_tar(&names).map(|m| (m.clone(), "ap.tar"))).flatten());
+                self.archive = Some((f.clone(), names));
+                if let Some((member, local)) = inner {
+                    let dst = self.cached(&self.out.join(local), &f, |d| firmware::extract_member(&f, &member, d))?;
+                    if local == "ap.tar" {
+                        self.archive = None;
+                    }
+                    return self.open(dst, depth + 1);
+                }
+            }
+            // a super image, or something only the LP parser can judge
+            Kind::Super | Kind::Other => self.super_file = Some(f),
+        }
+        Ok(())
     }
 
     fn find(&mut self, p: &str) -> PResult<Option<PathBuf>> {
@@ -204,33 +273,49 @@ impl Finder {
                 return self.raw(&f, &name).map(Some);
             }
         }
-        let Some(sup) = self.super_file.clone().filter(|s| s.is_file()) else {
-            return Ok(None);
-        };
-        if self.meta.is_none() {
-            self.meta = Some(open_super_img(&sup)?);
+        self.resolve()?;
+        if let Some((arc, names)) = self.archive.clone() {
+            if let Some(m) = firmware::find_member(&names, &format!("{name}.img")).or_else(|| firmware::find_member(&names, &format!("{p}.img"))) {
+                let m = m.clone();
+                let dst = self.cached(&self.out.join(format!("{name}.img")), &arc, |d| firmware::extract_member(&arc, &m, d))?;
+                return self.raw(&dst, &name).map(Some);
+            }
         }
-        let meta = self.meta.as_ref().unwrap();
-        let Some(part) = meta.partitions.iter().find(|x| x.name == name) else {
-            return Ok(None);
-        };
-        if meta.partition_extents(part).is_empty() {
-            return Ok(None);
+        if let Some(sup) = self.super_file.clone().filter(|s| s.is_file()) {
+            if self.meta.is_none() {
+                self.meta = Some(open_super_img(&sup)?);
+            }
+            let meta = self.meta.as_ref().unwrap();
+            let Some(part) = meta.partitions.iter().find(|x| x.name == name) else {
+                return Ok(None);
+            };
+            if meta.partition_extents(part).is_empty() {
+                return Ok(None);
+            }
+            let size = meta.partition_size(&name).unwrap_or(0);
+            io(&self.out, std::fs::create_dir_all(&self.out))?;
+            let out = self.out.join(format!("{name}.img"));
+            // the extraction is reused only while the super image it came from is unchanged
+            let stamp_file = self.out.join(format!("{name}.img.from"));
+            let stamp = super_stamp(&sup)?;
+            let cached = std::fs::metadata(&out).map(|m| m.len() == size).unwrap_or(false)
+                && std::fs::read_to_string(&stamp_file).is_ok_and(|s| s == stamp);
+            if !cached {
+                let _ = std::fs::remove_file(&stamp_file);
+                lpunpack_partition(&sup, &name, &out)?;
+                io(&stamp_file, std::fs::write(&stamp_file, &stamp))?;
+            }
+            return self.raw(&out, &name).map(Some);
         }
-        let size = meta.partition_size(&name).unwrap_or(0);
-        io(&self.out, std::fs::create_dir_all(&self.out))?;
-        let out = self.out.join(format!("{name}.img"));
-        // the extraction is reused only while the super image it came from is unchanged
-        let stamp_file = self.out.join(format!("{name}.img.from"));
-        let stamp = super_stamp(&sup)?;
-        let cached = std::fs::metadata(&out).map(|m| m.len() == size).unwrap_or(false)
-            && std::fs::read_to_string(&stamp_file).is_ok_and(|s| s == stamp);
-        if !cached {
-            let _ = std::fs::remove_file(&stamp_file);
-            lpunpack_partition(&sup, &name, &out)?;
-            io(&stamp_file, std::fs::write(&stamp_file, &stamp))?;
+        if let Some(pl) = self.payload.clone() {
+            // payload partitions carry no slot suffix
+            if !firmware::payload_has(&pl, p)? {
+                return Ok(None);
+            }
+            let dst = self.cached(&self.out.join(format!("{p}.img")), &pl, |d| firmware::payload_partition(&pl, p, d))?;
+            return self.raw(&dst, &name).map(Some);
         }
-        self.raw(&out, &name).map(Some)
+        Ok(None)
     }
 
     /// The image itself when raw; an unsparsed copy under `out` when sparse.
