@@ -60,6 +60,7 @@ pub fn super_img(out: &Path, parts: &[(&str, Option<&Path>)], ab: bool, sparse: 
         groups,
         partitions,
         images,
+        super_name: "super".into(),
     };
     lpmake(&args, out).unwrap();
 }

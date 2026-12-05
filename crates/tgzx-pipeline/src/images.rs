@@ -184,6 +184,7 @@ pub fn build_super(r: &Recipe, imgs: &BTreeMap<String, PathBuf>, out: &Path) -> 
         groups,
         partitions,
         images,
+        super_name: "super".into(),
     };
     lpmake(&args, out)?;
     Ok(())

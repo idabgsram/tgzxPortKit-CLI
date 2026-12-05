@@ -60,6 +60,7 @@ fn super_img(dir: &Path, sparse: bool) -> PathBuf {
             groups: vec![LpGroup { name: "main_a".into(), max_size: 24 * MIB }],
             partitions,
             images,
+            super_name: "super".into(),
         },
         &out,
     )
@@ -261,4 +262,26 @@ fn make_usage_errors_exit_2_and_missing_recipe_exits_1() {
         .unwrap();
     assert_eq!(s.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&s.stderr).contains("source rom nope"), "{}", String::from_utf8_lossy(&s.stderr));
+}
+
+#[test]
+fn lpmake_super_name_is_reported_by_info() {
+    let t = tempfile::tempdir().unwrap();
+    let sys = t.path().join("system.img");
+    ext4(&sys, 4 * MIB, 1);
+    let out = t.path().join("super_b.img");
+    run_ok(&[
+        "utils", "lpmake",
+        "--device-size", &(16 * MIB).to_string(),
+        "--metadata-size", "65536",
+        "--metadata-slots", "3",
+        "--super-name", "super_b",
+        "--group", &format!("main_b:{}", 15 * MIB),
+        "--partition", &format!("system_b:readonly:{}:main_b", 4 * MIB),
+        "--image", &format!("system_b={}", sys.display()),
+        "--output", out.to_str().unwrap(),
+    ]);
+    let v = json(&["utils", "info", out.to_str().unwrap(), "--json"]);
+    assert_eq!(v["super_name"], "super_b");
+    assert_eq!(names(&v), ["system_b"]);
 }

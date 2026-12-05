@@ -24,6 +24,9 @@ pub struct LpMakeArgs {
     pub partitions: Vec<LpPartition>,
     /// Map from partition name to source image path.
     pub images: HashMap<String, PathBuf>,
+    /// Name of the block device holding the metadata: "super", or e.g. "super_b" for
+    /// a slot with a super partition of its own.
+    pub super_name: String,
 }
 
 /// A partition group (capacity pool).
@@ -131,6 +134,9 @@ pub fn lpmake(args: &LpMakeArgs, output: &Path) -> FsResult<()> {
         });
     }
 
+    if args.super_name.is_empty() || args.super_name.len() > 36 || !args.super_name.is_ascii() {
+        return Err(FsError::InvalidFormat(format!("super name '{}' must be 1 to 36 ASCII bytes", args.super_name)));
+    }
     if sector_cursor * 512 > args.device_size {
         return Err(FsError::InvalidFormat(format!(
             "Partitions need {} bytes but the super device is {} bytes",
@@ -158,7 +164,7 @@ pub fn lpmake(args: &LpMakeArgs, output: &Path) -> FsResult<()> {
         alignment: 1048576,
         alignment_offset: 0,
         size: args.device_size,
-        partition_name: "super".to_string(),
+        partition_name: args.super_name.clone(),
         flags: 0, // Block device flags are always 0
     }];
 
@@ -500,6 +506,7 @@ mod tests {
                 },
             ],
             images: HashMap::new(),
+            super_name: "super".into(),
         }
     }
 

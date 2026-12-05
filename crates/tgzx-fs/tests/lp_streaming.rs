@@ -59,6 +59,7 @@ fn args(images: HashMap<String, PathBuf>, sparse: bool, group_max: u64) -> LpMak
         ],
         partitions,
         images,
+        super_name: "super".into(),
     }
 }
 
@@ -196,4 +197,16 @@ fn sparse_super_matches_simg2img() {
     let st = std::process::Command::new("simg2img").arg(&sp).arg(&dec).output().unwrap();
     assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
     assert!(std::fs::read(&raw).unwrap() == std::fs::read(&dec).unwrap());
+}
+
+#[test]
+fn lpmake_names_the_super_block_device() {
+    let t = tempfile::tempdir().unwrap();
+    let sup = t.path().join("super_b.img");
+    let mut a = args(inputs(t.path()), false, 32 * MIB);
+    a.super_name = "super_b".into();
+    lpmake(&a, &sup).unwrap();
+    let m = tgzx_fs::lp::open_super_img(&sup).unwrap();
+    assert_eq!(m.block_devices.len(), 1);
+    assert_eq!(m.block_devices[0].partition_name, "super_b");
 }

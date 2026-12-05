@@ -28,6 +28,7 @@
 //!         group: "default".into(),
 //!     }],
 //!     images: HashMap::new(),
+//!     super_name: "super".into(),
 //! };
 //! lpmake(&args, Path::new("new_super.img")).unwrap();
 //! ```

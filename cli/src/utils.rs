@@ -94,6 +94,9 @@ pub struct LpmakeArgs {
     /// NAME=PATH, repeatable
     #[arg(long = "image")]
     images: Vec<String>,
+    /// Block device name recorded in the metadata (super_b for a slot's own super)
+    #[arg(long, default_value = "super")]
+    super_name: String,
     #[arg(long)]
     output: PathBuf,
 }
@@ -269,6 +272,7 @@ fn info(file: &Path, json_out: bool) -> Result<()> {
                     })
                 })
                 .collect();
+            v["super_name"] = json!(meta.block_devices.first().map(|b| b.partition_name.clone()).unwrap_or_default());
             v["slots"] = json!(meta.geometry.metadata_slot_count);
             v["metadata_size"] = json!(meta.geometry.metadata_max_size);
             v["groups"] = meta.groups.iter().map(|g| json!({ "name": g.name, "max_size": g.maximum_size })).collect();
@@ -317,7 +321,7 @@ fn info(file: &Path, json_out: bool) -> Result<()> {
     }
     println!("type: {}{}", kind.name(), if sparse { " (sparse)" } else { "" });
     println!("size: {}", v["size"]);
-    for key in ["block_size", "slots", "metadata_size", "entries", "file_bytes"] {
+    for key in ["block_size", "super_name", "slots", "metadata_size", "entries", "file_bytes"] {
         if !v[key].is_null() {
             println!("{key}: {}", v[key]);
         }
@@ -404,6 +408,7 @@ fn lpmake(a: LpmakeArgs, json_out: bool) -> Result<()> {
         groups,
         partitions,
         images,
+        super_name: a.super_name,
     };
     tgzx_fs::lp::lpmake(&args, &a.output)?;
     done(json_out, json!({ "output": a.output }))

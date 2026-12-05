@@ -153,6 +153,7 @@ fn lp_args(parts: &[(&str, u64)], images: HashMap<String, PathBuf>) -> LpMakeArg
             .map(|(n, s)| LpPartition { name: n.to_string(), readonly: true, size: *s, group: "main".into() })
             .collect(),
         images,
+        super_name: "super".into(),
     }
 }
 

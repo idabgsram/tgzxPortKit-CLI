@@ -108,6 +108,7 @@ fn lp_open_truncated_is_error() {
         groups: vec![LpGroup { name: "main".into(), max_size: 0 }],
         partitions: vec![LpPartition { name: "system".into(), readonly: true, size: 4 << 20, group: "main".into() }],
         images: [("system".to_string(), sys.clone())].into_iter().collect(),
+        super_name: "super".into(),
     };
     let sup = t.path().join("super.img");
     lpmake(&args, &sup).unwrap();
