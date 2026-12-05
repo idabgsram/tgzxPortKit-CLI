@@ -1,0 +1,98 @@
+//! Maps the paths scripts use onto what a builtin may touch.
+
+use std::path::{Component, Path, PathBuf};
+
+/// Where a script path lands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Resolved {
+    /// Inside workspace `ws_index`'s tree; `rel` uses `/` and has no leading slash ("" = root).
+    Ws { ws_index: usize, rel: String },
+    /// Inside a read-only root.
+    ReadOnly(PathBuf),
+    /// Inside the run's scratch dir (also where `/tmp/...` lands).
+    Scratch(PathBuf),
+    /// `/dev/null`.
+    DevNull,
+}
+
+impl Resolved {
+    /// The host path behind it (`None` for `/dev/null`).
+    pub fn host(&self, roots: &Roots) -> Option<PathBuf> {
+        match self {
+            Resolved::Ws { ws_index, rel } => {
+                let mut p = roots.trees[*ws_index].clone();
+                if !rel.is_empty() {
+                    p.extend(rel.split('/'));
+                }
+                Some(p)
+            }
+            Resolved::ReadOnly(p) | Resolved::Scratch(p) => Some(p.clone()),
+            Resolved::DevNull => None,
+        }
+    }
+}
+
+/// The roots of one run.
+#[derive(Clone, Debug, Default)]
+pub struct Roots {
+    /// Workspace `tree/` dirs, in workspace order.
+    pub trees: Vec<PathBuf>,
+    pub readonly: Vec<PathBuf>,
+    pub scratch: PathBuf,
+}
+
+impl Roots {
+    pub fn new(workspaces: &[PathBuf], readonly: &[PathBuf], scratch: &Path) -> Self {
+        Roots {
+            trees: workspaces.iter().map(|w| absolute(&w.join("tree"))).collect(),
+            readonly: readonly.iter().map(|r| absolute(r)).collect(),
+            scratch: absolute(scratch),
+        }
+    }
+
+    /// Resolves `p` (relative to `cwd`) or explains why it is out of reach.
+    pub fn resolve(&self, cwd: &Path, p: &str) -> Result<Resolved, String> {
+        if p == "/dev/null" {
+            return Ok(Resolved::DevNull);
+        }
+        if p == "/tmp" || p.starts_with("/tmp/") {
+            return Ok(Resolved::Scratch(normalize(&self.scratch.join(p[4..].trim_start_matches('/')))));
+        }
+        let full = normalize(&cwd.join(p));
+        for (i, t) in self.trees.iter().enumerate() {
+            if let Ok(rest) = full.strip_prefix(t) {
+                let rel: Vec<String> = rest.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                return Ok(Resolved::Ws { ws_index: i, rel: rel.join("/") });
+            }
+        }
+        if full.starts_with(&self.scratch) {
+            return Ok(Resolved::Scratch(full));
+        }
+        if self.readonly.iter().any(|r| full.starts_with(r)) {
+            return Ok(Resolved::ReadOnly(full));
+        }
+        Err(format!("{p}: outside the workspaces and resources"))
+    }
+}
+
+fn absolute(p: &Path) -> PathBuf {
+    let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    normalize(&p)
+}
+
+/// Lexical normalization: drops `.`, applies `..` (never above the root).
+pub fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(out.components().next_back(), Some(Component::RootDir | Component::Prefix(_)) | None) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}

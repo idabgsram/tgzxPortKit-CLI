@@ -208,3 +208,28 @@ fn listing(img: &str) -> serde_json::Value {
     }
     v
 }
+
+#[test]
+fn sh_runs_script_and_reports_errors() {
+    let t = tempfile::tempdir().unwrap();
+    let res = t.path().join("res");
+    std::fs::create_dir_all(&res).unwrap();
+    let out = t.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let ok = res.join("ok.sh");
+    std::fs::write(&ok, "echo \"$1\" > \"$2/v\"\n").unwrap();
+    let o = out.to_str().unwrap();
+    let res_s = res.to_str().unwrap();
+    let v = json(&["--json", "sh", ok.to_str().unwrap(), "hi", o, "--resources", res_s]);
+    assert_eq!(v["exit_code"], 0);
+    assert!(v["error"].is_null());
+    assert_eq!(std::fs::read_to_string(out.join("v")).unwrap(), "hi\n");
+
+    let bad = res.join("bad.sh");
+    std::fs::write(&bad, "true\nfrobnicate\n").unwrap();
+    let r = tgzx().args(["--json", "sh", bad.to_str().unwrap(), "--resources", res_s]).output().unwrap();
+    assert_eq!(r.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["error"]["command"], "frobnicate");
+    assert_eq!(v["error"]["line"], 2);
+}

@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 
+mod sh;
 mod utils;
 
 #[derive(Parser)]
@@ -19,12 +20,19 @@ enum Command {
         #[command(subcommand)]
         tool: utils::UtilsCommand,
     },
+    /// Run a recipe script on the built-in shell
+    Sh(sh::ShArgs),
 }
 
 fn main() {
     let cli = Cli::parse();
     let r = match cli.command {
         Command::Utils { tool } => utils::run(tool, cli.json),
+        Command::Sh(a) => match sh::run(a, cli.json) {
+            Ok(0) => Ok(()),
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
     };
     if let Err(e) = r {
         eprintln!("error: {e:#}");

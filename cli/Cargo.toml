@@ -14,6 +14,8 @@ clap = { version = "4", features = ["derive"] }
 serde_json = "1"
 tgzx-fs = { path = "../crates/tgzx-fs" }
 tgzx-workspace = { path = "../crates/tgzx-workspace" }
+tgzx-sh = { path = "../crates/tgzx-sh" }
+tempfile = "3"
 
 [dev-dependencies]
 tempfile = "3"
