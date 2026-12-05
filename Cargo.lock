@@ -2599,6 +2599,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tgzx-pipeline"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "tgzx-fs",
+ "tgzx-sh",
+ "tgzx-workspace",
+ "thiserror",
+]
+
+[[package]]
 name = "tgzx-sh"
 version = "0.1.0"
 dependencies = [

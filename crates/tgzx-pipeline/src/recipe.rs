@@ -1,0 +1,278 @@
+//! Loading a recipe pair (source ROM + target device) and locating every partition image.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use tgzx_fs::erofs::ErofsImage;
+use tgzx_fs::ext4::Ext4Image;
+use tgzx_fs::lp::{lpunpack_partition, open_super_img, LpMetadata};
+use tgzx_fs::{FileNode, FileSource};
+
+use crate::config::{is_true, list, parse_config, read_config};
+use crate::{io, PError, PResult};
+
+pub type Config = BTreeMap<String, String>;
+
+/// A source ROM recipe and a target device recipe, resolved for one build.
+#[derive(Debug, Clone)]
+pub struct Recipe {
+    pub resources: PathBuf,
+    pub rom: String,
+    pub device: String,
+    pub build_type: String,
+    pub source_dir: PathBuf,
+    pub device_dir: PathBuf,
+    pub source_cfg: Config,
+    pub device_cfg: Config,
+    /// Source ROM SDK (`ro.build.version.sdk` of the source system image).
+    pub sdk: u32,
+    /// Source ROM Android version (`ro.build.version.release`).
+    pub android: String,
+}
+
+impl Recipe {
+    /// `debug`, `debug_*` and anything not starting with `release` count as debug-like for
+    /// exclude lists only when exactly `debug` or `debug*`.
+    pub fn is_debug(&self) -> bool {
+        self.build_type.starts_with("debug")
+    }
+    pub fn is_release(&self) -> bool {
+        self.build_type.starts_with("release")
+    }
+    pub fn feature_config(&self) -> String {
+        self.device_cfg.get("DEVICE_FEATURE_CONFIG").cloned().unwrap_or_default()
+    }
+}
+
+/// Every partition image the build reads, raw (never sparse).
+#[derive(Debug, Clone, Default)]
+pub struct Inputs {
+    /// `SOURCE_MAKE_FILE` partitions found in the source ROM.
+    pub source: BTreeMap<String, PathBuf>,
+    /// `DEVICE_MAKE_FILE` partitions found for the target device.
+    pub target: BTreeMap<String, PathBuf>,
+    /// `SOURCE_MAKE_FILE` in config order.
+    pub make: Vec<String>,
+    /// `SOURCE_COPY_IMAGE`: built from the source ROM.
+    pub copy: Vec<String>,
+    /// `DEVICE_USE_IMAGE`: built from the target device.
+    pub use_: Vec<String>,
+    /// `SOURCE_CREATE_IMAGE`: built from scratch.
+    pub create: Vec<String>,
+    /// `SOURCE_EMBED_SYSTEM_IMAGE`: merged into the system root.
+    pub embed: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+fn load_cfg(path: &Path, what: &str) -> PResult<Config> {
+    if !path.is_file() {
+        return Err(PError::Config(format!("{what} configuration not found: {}", path.display())));
+    }
+    let c = read_config(path)?;
+    if c.is_empty() {
+        return Err(PError::Config(format!("{what} configuration is empty: {}", path.display())));
+    }
+    Ok(c)
+}
+
+/// Loads `sources/<rom>` and `base_devices/sdk<N>/<device>` (N = the source system's SDK) and
+/// resolves every partition image; images taken out of a super image or unsparsed are written
+/// under `inputs_dir`.
+pub fn load(resources: &Path, rom: &str, device: &str, build_type: &str, inputs_dir: &Path) -> PResult<(Recipe, Inputs)> {
+    let source_dir = resources.join("sources").join(rom);
+    let source_cfg = load_cfg(&source_dir.join("config"), &format!("source rom {rom}"))?;
+    let mut inp = Inputs {
+        make: list(&source_cfg, "SOURCE_MAKE_FILE"),
+        copy: list(&source_cfg, "SOURCE_COPY_IMAGE"),
+        create: list(&source_cfg, "SOURCE_CREATE_IMAGE"),
+        embed: list(&source_cfg, "SOURCE_EMBED_SYSTEM_IMAGE"),
+        ..Default::default()
+    };
+    let src_ab = is_true(&source_cfg, "SOURCE_AB_SLOT");
+    let mut finder = Finder::new(
+        &source_dir,
+        source_cfg.get("SOURCE_IMAGE_FILE").map(String::as_str),
+        if src_ab { "_a" } else { "" },
+        &inputs_dir.join("source"),
+    );
+    for p in inp.make.clone() {
+        match finder.find(&p)? {
+            Some(path) => {
+                inp.source.insert(p, path);
+            }
+            None if inp.create.contains(&p) => {}
+            None => inp.warnings.push(format!("source partition {p} not found in {rom}; skipped")),
+        }
+    }
+
+    let system = inp
+        .source
+        .get("system")
+        .ok_or_else(|| PError::Input(format!("source rom {rom} has no system image")))?;
+    let prop = read_image_file(system, "system/build.prop")?
+        .or(read_image_file(system, "build.prop")?)
+        .ok_or_else(|| PError::Input(format!("build.prop not found in {}", system.display())))?;
+    let prop = parse_config(&String::from_utf8_lossy(&prop));
+    let sdk: u32 = prop
+        .get("ro.build.version.sdk")
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| PError::Input("ro.build.version.sdk not found in the source build.prop".into()))?;
+    let android = prop
+        .get("ro.build.version.release")
+        .cloned()
+        .ok_or_else(|| PError::Input("ro.build.version.release not found in the source build.prop".into()))?;
+
+    let device_dir = resources.join("base_devices").join(format!("sdk{sdk}")).join(device);
+    if !device_dir.is_dir() {
+        return Err(PError::Input(format!("target device {device} with sdk{sdk} not found ({})", device_dir.display())));
+    }
+    let device_cfg = load_cfg(&device_dir.join("config"), &format!("target {device}"))?;
+    inp.use_ = list(&device_cfg, "DEVICE_USE_IMAGE");
+    for p in &inp.copy {
+        if inp.use_.contains(p) {
+            return Err(PError::Config(format!("partition {p} is in both SOURCE_COPY_IMAGE and DEVICE_USE_IMAGE")));
+        }
+        if inp.create.contains(p) {
+            return Err(PError::Config(format!("partition {p} is in both SOURCE_COPY_IMAGE and SOURCE_CREATE_IMAGE")));
+        }
+    }
+    for p in &inp.copy {
+        if !inp.source.contains_key(p) {
+            return Err(PError::Input(format!("source partition {p} (SOURCE_COPY_IMAGE) not found in {rom}")));
+        }
+    }
+
+    let dev_ab = is_true(&device_cfg, "DEVICE_AB_SLOT");
+    let mut tfinder = Finder::new(
+        &device_dir,
+        device_cfg.get("DEVICE_IMAGE_FILE").map(String::as_str),
+        if dev_ab { "_a" } else { "" },
+        &inputs_dir.join("target"),
+    );
+    for p in list(&device_cfg, "DEVICE_MAKE_FILE") {
+        match tfinder.find(&p)? {
+            Some(path) => {
+                inp.target.insert(p, path);
+            }
+            None => inp.warnings.push(format!("target partition {p} not found for {device}; skipped")),
+        }
+    }
+    for p in &inp.use_ {
+        if !inp.target.contains_key(p) {
+            return Err(PError::Input(format!("target partition {p} (DEVICE_USE_IMAGE) not found for {device}")));
+        }
+    }
+
+    let recipe = Recipe {
+        resources: resources.to_path_buf(),
+        rom: rom.into(),
+        device: device.into(),
+        build_type: build_type.into(),
+        source_dir,
+        device_dir,
+        source_cfg,
+        device_cfg,
+        sdk,
+        android,
+    };
+    Ok((recipe, inp))
+}
+
+/// Finds `images/<p><suffix>.img|.ext` in a recipe dir, else takes `<p><suffix>` out of the
+/// recipe's super image.
+struct Finder {
+    images: PathBuf,
+    super_file: Option<PathBuf>,
+    suffix: &'static str,
+    out: PathBuf,
+    meta: Option<LpMetadata>,
+}
+
+impl Finder {
+    fn new(dir: &Path, super_file: Option<&str>, suffix: &'static str, out: &Path) -> Self {
+        let images = dir.join("images");
+        let super_file = super_file.filter(|s| !s.is_empty()).map(|s| images.join(s));
+        Finder { images, super_file, suffix, out: out.to_path_buf(), meta: None }
+    }
+
+    fn find(&mut self, p: &str) -> PResult<Option<PathBuf>> {
+        let name = format!("{p}{}", self.suffix);
+        for ext in ["img", "ext"] {
+            let f = self.images.join(format!("{name}.{ext}"));
+            if f.is_file() {
+                return self.raw(&f, &name).map(Some);
+            }
+        }
+        let Some(sup) = self.super_file.clone().filter(|s| s.is_file()) else {
+            return Ok(None);
+        };
+        if self.meta.is_none() {
+            self.meta = Some(open_super_img(&sup)?);
+        }
+        let meta = self.meta.as_ref().unwrap();
+        let Some(part) = meta.partitions.iter().find(|x| x.name == name) else {
+            return Ok(None);
+        };
+        if meta.partition_extents(part).is_empty() {
+            return Ok(None);
+        }
+        let size = meta.partition_size(&name).unwrap_or(0);
+        io(&self.out, std::fs::create_dir_all(&self.out))?;
+        let out = self.out.join(format!("{name}.img"));
+        let cached = std::fs::metadata(&out).map(|m| m.len() == size).unwrap_or(false);
+        if !cached {
+            lpunpack_partition(&sup, &name, &out)?;
+        }
+        self.raw(&out, &name).map(Some)
+    }
+
+    /// The image itself when raw; an unsparsed copy under `out` when sparse.
+    fn raw(&self, f: &Path, name: &str) -> PResult<PathBuf> {
+        if !is_sparse(f)? {
+            return Ok(f.to_path_buf());
+        }
+        io(&self.out, std::fs::create_dir_all(&self.out))?;
+        let out = self.out.join(format!("{name}.unsparsed.img"));
+        tgzx_fs::sparse::unsparse(f, &out)?;
+        Ok(out)
+    }
+}
+
+fn is_sparse(f: &Path) -> PResult<bool> {
+    let mut b = [0u8; 4];
+    let mut h = io(f, std::fs::File::open(f))?;
+    Ok(h.read_exact(&mut b).is_ok() && u32::from_le_bytes(b) == tgzx_fs::sparse::SPARSE_MAGIC)
+}
+
+/// Content of `path` (no leading `/`) inside a raw ext4 or EROFS image; `None` when absent.
+pub fn read_image_file(image: &Path, path: &str) -> PResult<Option<Vec<u8>>> {
+    let mut f = io(image, std::fs::File::open(image))?;
+    let mut b = [0u8; 4];
+    io(image, f.seek(SeekFrom::Start(1024)))?;
+    io(image, f.read_exact(&mut b))?;
+    let get = |root: &FileNode, src: &dyn FileSource| -> PResult<Option<Vec<u8>>> {
+        let mut n = root;
+        for part in path.split('/') {
+            match n.children.iter().find(|c| c.name == part) {
+                Some(c) => n = c,
+                None => return Ok(None),
+            }
+        }
+        if n.mode & 0o170000 != 0o100000 {
+            return Ok(None);
+        }
+        let mut v = Vec::new();
+        src.read_to(n.id, &mut v)?;
+        Ok(Some(v))
+    };
+    if u32::from_le_bytes(b) == 0xE0F5_E1E2 {
+        let img = ErofsImage::open(image)?;
+        let root = img.build_tree()?;
+        get(&root, &img)
+    } else {
+        let img = Ext4Image::open(image)?;
+        let root = img.build_tree()?;
+        get(&root, &img)
+    }
+}
