@@ -740,21 +740,35 @@ impl Ext4Creator {
             }
         }
 
-        // 3. Inode and extents.
+        // 3. All-zero blocks become holes (as AOSP's image tools do): free them and map
+        //    only the data runs.
+        let runs = self.data_runs(&chunks);
+        for (b, n) in zero_ranges(&chunks, &runs) {
+            self.free_blocks(b, n)?;
+        }
+
+        // 4. Inode and extents.
         if chunks.is_empty() {
             self.write_inode(ino, file_mode, uid, gid, size, mtime, 0, 1, None)?;
+        } else if runs.is_empty() {
+            self.write_inode(ino, file_mode, uid, gid, size, mtime, EXT4_EXTENTS_FL, 1, None)?;
+            let off = self.inode_offset(ino)?;
+            write_u16(&mut self.data, off + 0x28, EXTENT_MAGIC);
+            write_u16(&mut self.data, off + 0x2A, 0);
+            write_u16(&mut self.data, off + 0x2C, 4);
+            write_u16(&mut self.data, off + 0x2E, 0);
         } else {
-            let (b0, n0) = chunks[0];
+            let (l0, b0, n0) = runs[0];
             self.write_inode(ino, file_mode, uid, gid, size, mtime, EXT4_EXTENTS_FL, 1,
                 Some((b0, n0 as u16)))?;
-            let mut logical = n0;
-            for &(b, n) in &chunks[1..] {
+            let off = self.inode_offset(ino)?;
+            write_u32(&mut self.data, off + 0x28 + 12, l0);
+            for &(l, b, n) in &runs[1..] {
                 // May allocate extent tree blocks (which update i_blocks itself).
-                self.add_extent_to_inode_at(ino, b, n as u16, logical)?;
+                self.add_extent_to_inode_at(ino, b, n as u16, l)?;
                 let inode_off = self.inode_offset(ino)?;
                 let current_blocks = le_u32(&self.data, inode_off + 0x1C);
                 write_u32(&mut self.data, inode_off + 0x1C, current_blocks + n * (self.block_size / 512));
-                logical += n;
             }
         }
 
@@ -763,6 +777,41 @@ impl Ext4Creator {
         }
         self.add_dir_entry(parent_ino, name, ino, FT_REG_FILE)?;
         Ok(ino)
+    }
+
+    /// Runs of non-zero blocks in `chunks`: (logical block, physical block, length),
+    /// split at chunk boundaries and at the extent length limit.
+    fn data_runs(&self, chunks: &[(u64, u32)]) -> Vec<(u32, u64, u32)> {
+        let bs = self.block_size as usize;
+        let mut runs: Vec<(u32, u64, u32)> = Vec::new();
+        let mut logical = 0u32;
+        for &(b, n) in chunks {
+            let mut open: Option<(u32, u64, u32)> = None;
+            for k in 0..n {
+                let pb = b + k as u64;
+                let off = pb as usize * bs;
+                let zero = self.data[off..off + bs].iter().all(|&x| x == 0);
+                match (&mut open, zero) {
+                    (Some(r), false) if r.2 < 32767 => r.2 += 1,
+                    (_, false) => {
+                        if let Some(r) = open.take() {
+                            runs.push(r);
+                        }
+                        open = Some((logical + k, pb, 1));
+                    }
+                    (_, true) => {
+                        if let Some(r) = open.take() {
+                            runs.push(r);
+                        }
+                    }
+                }
+            }
+            if let Some(r) = open {
+                runs.push(r);
+            }
+            logical += n;
+        }
+        runs
     }
 
     /// Create a directory.
@@ -2747,6 +2796,28 @@ fn write_xattr_entries(buf: &mut [u8], entries_at: usize, end: usize, entries: &
     block_hash
 }
 
+/// The blocks of `chunks` not covered by `runs`, as (first block, count) ranges.
+fn zero_ranges(chunks: &[(u64, u32)], runs: &[(u32, u64, u32)]) -> Vec<(u64, u32)> {
+    let mut out = Vec::new();
+    for &(b, n) in chunks {
+        let end = b + n as u64;
+        let mut cur = b;
+        let mut inside: Vec<(u64, u64)> =
+            runs.iter().map(|r| (r.1, r.1 + r.2 as u64)).filter(|r| r.0 >= b && r.1 <= end).collect();
+        inside.sort();
+        for (s, e) in inside {
+            if s > cur {
+                out.push((cur, (s - cur) as u32));
+            }
+            cur = e;
+        }
+        if cur < end {
+            out.push((cur, (end - cur) as u32));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2919,6 +2990,29 @@ mod tests {
         assert!(found.is_some(), "test.txt not found in root directory");
         assert_eq!(found.unwrap().inode, ino);
         assert_eq!(found.unwrap().file_type, FT_REG_FILE);
+    }
+
+    #[test]
+    fn zero_blocks_become_holes() {
+        let mut creator = Ext4Creator::new(8 * 1024 * 1024).unwrap();
+        let free_before = creator.free_blocks_count();
+        // blocks: [zero][data][zero][zero][data tail]
+        let mut content = vec![0u8; 4 * 4096 + 100];
+        content[4096..8192].fill(7);
+        content[4 * 4096..].fill(9);
+        let ino = creator.add_file(ROOT_INODE, "sparse", &content, 0o644, 0, 0, 0, None).unwrap();
+        let all_zero = creator.add_file(ROOT_INODE, "zeros", &vec![0u8; 3 * 4096], 0o644, 0, 0, 0, None).unwrap();
+        let used = free_before - creator.free_blocks_count();
+        let data = creator.finish();
+        let sb = Superblock::parse(&data).unwrap();
+        let groups = read_group_descs(&data, &sb).unwrap();
+        let inode = Inode::parse(&data, ino, &sb, &groups).unwrap();
+        assert_eq!(read_file_data(&data, &inode, sb.block_size).unwrap(), content);
+        assert_eq!(inode.blocks, 2 * 8, "i_blocks counts only the 2 data blocks");
+        let z = Inode::parse(&data, all_zero, &sb, &groups).unwrap();
+        assert_eq!(read_file_data(&data, &z, sb.block_size).unwrap(), vec![0u8; 3 * 4096]);
+        assert_eq!(z.blocks, 0);
+        assert_eq!(used, 2, "only data blocks stay allocated");
     }
 
     #[test]
