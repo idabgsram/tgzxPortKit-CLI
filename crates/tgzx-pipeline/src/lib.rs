@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod recipe;
+pub mod scripts;
 pub mod stage;
 
 pub use recipe::{load, Inputs, Recipe};
@@ -16,6 +17,11 @@ pub enum PError {
     /// A partition image is missing or unreadable.
     #[error("input: {0}")]
     Input(String),
+    /// A recipe script stopped with an error.
+    #[error("{}: {message}", script.display())]
+    Script { script: PathBuf, message: String },
+    #[error(transparent)]
+    Sh(#[from] tgzx_sh::ShError),
     #[error(transparent)]
     Ws(#[from] tgzx_workspace::WsError),
     #[error(transparent)]

@@ -1,0 +1,146 @@
+//! Recipe scripts in the old engine's order, with its argument lists.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use tgzx_sh::{run_script, RunOptions};
+
+use crate::stage::Layout;
+use crate::{Inputs, PError, PResult, Recipe};
+
+/// One script that ran, with its warnings.
+#[derive(Debug, Clone)]
+pub struct ScriptRun {
+    pub script: PathBuf,
+    pub warnings: Vec<String>,
+}
+
+/// Super image order; partitions not listed come after, by name.
+pub const PARTITION_ORDER: &[&str] = &["odm_dlkm", "product", "system", "system_ext", "vendor", "vendor_dlkm"];
+
+/// `parts` in super order (then by name).
+pub fn ordered(parts: &[String]) -> Vec<String> {
+    let mut v = parts.to_vec();
+    v.sort_by_key(|p| (PARTITION_ORDER.iter().position(|x| x == p).unwrap_or(usize::MAX), p.clone()));
+    v
+}
+
+fn builder_name() -> String {
+    std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "tgzx".into())
+}
+
+fn machine_name() -> String {
+    if let Ok(t) = std::fs::read_to_string("/etc/os-release") {
+        for l in t.lines() {
+            if let Some(v) = l.strip_prefix("PRETTY_NAME=") {
+                return v.trim_matches('"').to_string();
+            }
+        }
+    }
+    std::env::consts::OS.to_string()
+}
+
+struct Runner {
+    opts: RunOptions,
+    runs: Vec<ScriptRun>,
+}
+
+impl Runner {
+    fn run(&mut self, script: PathBuf, args: Vec<Arg>) -> PResult<bool> {
+        if !script.is_file() {
+            return Ok(false);
+        }
+        let args: Vec<String> = args.into_iter().map(|a| a.0).collect();
+        let rep = run_script(&script, &args, &self.opts)?;
+        if let Some(d) = rep.error {
+            return Err(PError::Script { script, message: d.to_string() });
+        }
+        self.runs.push(ScriptRun { script, warnings: rep.warnings.iter().map(|w| w.to_string()).collect() });
+        Ok(true)
+    }
+}
+
+struct Arg(String);
+fn a(p: &Path) -> Arg {
+    Arg(p.to_string_lossy().into_owned())
+}
+fn s(v: &str) -> Arg {
+    Arg(v.to_string())
+}
+
+/// Runs every recipe script of the build:
+/// copy partitions: global, sdk, source, source.<device>, target;
+/// use partitions: global, sdk, source, target;
+/// then source scripts of `SOURCE_MAKE_FILE` partitions that have not run yet.
+/// A script error stops everything.
+pub fn run_all(r: &Recipe, inp: &Inputs, l: &Layout, tools: &Path, scratch: &Path) -> PResult<Vec<ScriptRun>> {
+    let mut workspaces = Vec::new();
+    for ent in std::fs::read_dir(&l.work).map_err(|err| PError::Io { path: l.work.clone(), err })? {
+        let p = ent.map_err(|err| PError::Io { path: l.work.clone(), err })?.path();
+        if p.join("meta.db").is_file() {
+            workspaces.push(p);
+        }
+    }
+    workspaces.sort();
+    let opts = RunOptions {
+        cwd: r.resources.parent().unwrap_or(&r.resources).to_path_buf(),
+        workspaces,
+        resources: vec![r.resources.clone(), tools.to_path_buf()],
+        scratch: scratch.to_path_buf(),
+        env: vec![],
+    };
+    let mut x = Runner { opts, runs: Vec::new() };
+
+    let res = &r.resources;
+    let global = res.join("common/global");
+    let sdkdir = res.join(format!("common/sdk{}", r.sdk));
+    let srcdir = &r.source_dir;
+    let devdir = &r.device_dir;
+    let bt = r.build_type.as_str();
+    let sar = r.device_cfg.get("DEVICE_SYSTEM_AS_ROOT").cloned().unwrap_or_default();
+    let feat = r.feature_config();
+    let (builder, machine) = (builder_name(), machine_name());
+    let dev = &r.device;
+    let tree = |ws: PathBuf| Layout::tree(&ws);
+
+    let mut done: BTreeSet<String> = BTreeSet::new();
+    let part = |x: &mut Runner, p: &str, with_device: bool, done: &mut BTreeSet<String>| -> PResult<()> {
+        let b = tree(l.build(p));
+        x.run(
+            global.join(format!("{p}.sh")),
+            vec![a(&b), a(&global), s(bt), a(tools), s(&sar), s(&builder), s(&machine), s(&r.rom), s(dev), s(&feat)],
+        )?;
+        x.run(sdkdir.join(format!("{p}.sh")), vec![a(&b), a(&sdkdir), s(bt), a(tools), s(&sar), s(&feat)])?;
+        let sd = tree(l.src(p));
+        if srcdir.join(format!("{p}.sh")).is_file() {
+            done.insert(p.to_string());
+        }
+        x.run(srcdir.join(format!("{p}.sh")), vec![a(&b), a(&sd), a(srcdir), s(bt), a(tools), s(&feat)])?;
+        if with_device {
+            let f = srcdir.join(format!("{p}.{dev}.sh"));
+            if f.is_file() {
+                done.insert(format!("{p}.{dev}"));
+            }
+            x.run(f, vec![a(&b), a(&sd), a(srcdir), s(bt), a(tools), a(devdir), s(&feat)])?;
+        }
+        x.run(devdir.join(format!("{p}.sh")), vec![a(&b), a(&tree(l.target(p))), a(devdir), s(bt), a(tools), s(&feat)])?;
+        Ok(())
+    };
+    for p in ordered(&inp.copy) {
+        part(&mut x, &p, true, &mut done)?;
+    }
+    for p in ordered(&inp.use_) {
+        part(&mut x, &p, false, &mut done)?;
+    }
+    for p in &inp.make {
+        let b = if l.build(p).join("meta.db").is_file() { tree(l.build(p)) } else { tree(l.src(p)) };
+        let sd = tree(l.src(p));
+        if !done.contains(p.as_str()) {
+            x.run(srcdir.join(format!("{p}.sh")), vec![a(&b), a(&sd), a(srcdir), s(bt), a(tools), s(&feat)])?;
+        }
+        if !done.contains(&format!("{p}.{dev}")) {
+            x.run(srcdir.join(format!("{p}.{dev}.sh")), vec![a(&b), a(&sd), a(srcdir), s(bt), a(tools), a(devdir), s(&feat)])?;
+        }
+    }
+    Ok(x.runs)
+}
