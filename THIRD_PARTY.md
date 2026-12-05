@@ -64,6 +64,20 @@ DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
+## erofs-utils (liberofs)
+
+Used by: `crates/tgzx-fs/src/erofs/` (compact compression index decoding, from `lib/zmap.c`;
+on-disk structures from `include/erofs_fs.h`). These files are dual-licensed (lib: GPL-2.0+
+or Apache-2.0; erofs_fs.h: GPL-2.0 or Apache-2.0); tgzxPortKit uses them under Apache-2.0.
+
+```
+Copyright 2021-2022 Alibaba Cloud
+Copyright 2021-2022 Coolpad Group Limited
+Copyright 2020-2021 Gao Xiang
+Copyright 2018-2019 HUAWEI, Inc
+Copyright 2008-2021 OPPO Mobile Comm Corp., Ltd
+```
+
 ## Apache License 2.0
 
 ```
