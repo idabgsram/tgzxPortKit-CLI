@@ -1,6 +1,8 @@
 //! `tgzx make`: builds a ROM for a target device from recipes.
 
 pub mod config;
+pub mod images;
+pub mod make;
 pub mod recipe;
 pub mod scripts;
 pub mod stage;
@@ -20,6 +22,9 @@ pub enum PError {
     /// A recipe script stopped with an error.
     #[error("{}: {message}", script.display())]
     Script { script: PathBuf, message: String },
+    /// The SELinux policy does not compile.
+    #[error("SELinux: {0}")]
+    Selinux(String),
     #[error(transparent)]
     Sh(#[from] tgzx_sh::ShError),
     #[error(transparent)]

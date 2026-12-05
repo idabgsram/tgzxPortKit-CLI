@@ -246,3 +246,19 @@ fn sh_check_reports_files_and_unsupported() {
     assert_eq!(v["parse_errors"].as_array().unwrap().len(), 1);
     assert_eq!(v["unsupported"]["frobnicate"][0]["line"], 2);
 }
+
+#[test]
+fn make_usage_errors_exit_2_and_missing_recipe_exits_1() {
+    let s = tgzx().arg("make").output().unwrap();
+    assert_eq!(s.status.code(), Some(2));
+    let t = tempfile::tempdir().unwrap();
+    let s = tgzx()
+        .args(["make", "nope", "dev", "--resources"])
+        .arg(t.path())
+        .arg("--work")
+        .arg(t.path().join("w"))
+        .output()
+        .unwrap();
+    assert_eq!(s.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&s.stderr).contains("source rom nope"), "{}", String::from_utf8_lossy(&s.stderr));
+}

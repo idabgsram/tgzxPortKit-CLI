@@ -15,6 +15,7 @@ serde_json = "1"
 tgzx-fs = { path = "../crates/tgzx-fs" }
 tgzx-workspace = { path = "../crates/tgzx-workspace" }
 tgzx-sh = { path = "../crates/tgzx-sh" }
+tgzx-pipeline = { path = "../crates/tgzx-pipeline" }
 tempfile = "3"
 
 [dev-dependencies]

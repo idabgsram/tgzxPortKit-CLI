@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 
+mod make;
 mod sh;
 mod utils;
 
@@ -22,12 +23,15 @@ enum Command {
     },
     /// Run a recipe script on the built-in shell
     Sh(sh::ShArgs),
+    /// Build a source ROM for a target device
+    Make(make::MakeArgs),
 }
 
 fn main() {
     let cli = Cli::parse();
     let r = match cli.command {
         Command::Utils { tool } => utils::run(tool, cli.json),
+        Command::Make(a) => make::run(a, cli.json),
         Command::Sh(a) => match sh::run(a, cli.json) {
             Ok(0) => Ok(()),
             Ok(code) => std::process::exit(code),

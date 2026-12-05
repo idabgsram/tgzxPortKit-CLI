@@ -2569,6 +2569,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tgzx-fs",
+ "tgzx-pipeline",
  "tgzx-sh",
  "tgzx-workspace",
 ]
