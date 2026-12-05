@@ -374,7 +374,10 @@ impl Op<'_> {
                 Ok(())
             }
             kind => {
-                if existing.is_some() {
+                if let Some(ex) = &existing {
+                    if ex.kind == Kind::Dir {
+                        return Err(format!("cannot overwrite directory with non-directory '{arg}'"));
+                    }
                     self.remove(dst, arg)?;
                 }
                 match dst {
@@ -391,13 +394,16 @@ impl Op<'_> {
     }
 
     /// Applies `f` to the entry at each operand (and below with `recursive`).
-    /// Symlinks are changed only with `nofollow`; without it an explicit symlink
-    /// operand is an error and symlinks met while recursing are left alone.
+    /// An explicit symlink operand is changed only with `nofollow` (its target is on the
+    /// device). Symlinks met while recursing are changed when `links_in_recursion` (chown,
+    /// chcon: coreutils `-R` implies `-P`, which changes the link itself) or `nofollow`,
+    /// and left alone otherwise (chmod ignores symlinks while recursing).
     fn change(
         &mut self,
         paths: &[String],
         recursive: bool,
         nofollow: bool,
+        links_in_recursion: bool,
         mut f: impl FnMut(&mut Entry) -> R<()>,
         mut host: impl FnMut(&std::path::Path) -> R<()>,
     ) {
@@ -409,12 +415,13 @@ impl Op<'_> {
                     Loc::Ws(i, rel) => {
                         let i = *i;
                         let top = self.entry_at(i, rel)?.ok_or_else(|| format!("{arg}: No such file or directory"))?;
-                        if top.kind == Kind::Symlink && !nofollow {
+                        let links = nofollow || (recursive && links_in_recursion);
+                        if top.kind == Kind::Symlink && !links {
                             return Err(format!("{arg}: symlink not changed (target is on the device)"));
                         }
                         let list = if recursive && top.kind == Kind::Dir { self.walk(i, rel)? } else { vec![top] };
                         for mut e in list {
-                            if e.kind == Kind::Symlink && !nofollow {
+                            if e.kind == Kind::Symlink && !links {
                                 continue;
                             }
                             f(&mut e)?;
@@ -645,6 +652,12 @@ fn mv(op: &mut Op, args: &[String]) -> R<()> {
                 if let Some(ex) = op.stat(&target)? {
                     if ex.kind == Kind::Dir && node.kind != Kind::Dir {
                         return Err(format!("cannot overwrite directory '{dst_arg}' with non-directory"));
+                    }
+                    if ex.kind != Kind::Dir && node.kind == Kind::Dir {
+                        return Err(format!("cannot overwrite non-directory '{dst_arg}' with directory '{s}'"));
+                    }
+                    if ex.kind == Kind::Dir && !op.children(&target)?.is_empty() {
+                        return Err(format!("cannot move '{s}' to '{dst_arg}': Directory not empty"));
                     }
                     op.remove(&target, dst_arg)?;
                 }
@@ -922,6 +935,7 @@ fn chmod(op: &mut Op, args: &[String]) -> R<()> {
         paths,
         recursive,
         false,
+        false,
         |e| {
             e.mode = match (fixed, &spec) {
                 (Some(m), _) => m,
@@ -1021,6 +1035,7 @@ fn chown(op: &mut Op, args: &[String]) -> R<()> {
         paths,
         recursive,
         nofollow,
+        true,
         |e| {
             if let Some(u) = uid {
                 e.uid = u;
@@ -1116,6 +1131,7 @@ fn chcon(op: &mut Op, args: &[String]) -> R<()> {
         paths,
         recursive,
         nofollow,
+        true,
         |e| {
             let v = new_ctx(&spec, e.xattrs.get(SELINUX).map(Vec::as_slice), inh.as_deref())?;
             e.xattrs.insert(SELINUX.into(), v);
@@ -1158,6 +1174,7 @@ fn setfattr(op: &mut Op, args: &[String]) -> R<()> {
         &p.ops,
         false,
         nofollow,
+        false,
         |e| {
             match &value {
                 Some(v) => {

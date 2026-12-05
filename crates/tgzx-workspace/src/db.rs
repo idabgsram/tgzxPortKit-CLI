@@ -10,6 +10,7 @@ pub(crate) const SCHEMA_VERSION: i32 = 2;
 pub(crate) fn init(c: &Connection) -> WsResult<()> {
     c.execute_batch(
         "PRAGMA journal_mode=WAL;
+         PRAGMA case_sensitive_like=ON;
          CREATE TABLE IF NOT EXISTS entries(
              path TEXT PRIMARY KEY, kind INTEGER NOT NULL, mode INTEGER NOT NULL,
              uid INTEGER NOT NULL, gid INTEGER NOT NULL, mtime INTEGER NOT NULL,
@@ -35,6 +36,8 @@ pub(crate) fn check_version(c: &Connection) -> WsResult<()> {
         return Err(crate::WsError::BadPath(format!("meta.db schema version {v}, expected {SCHEMA_VERSION}")));
     }
     c.pragma_update(None, "journal_mode", "WAL")?;
+    // Android paths are case-sensitive; LIKE must not reach case siblings (a/App vs a/app).
+    c.pragma_update(None, "case_sensitive_like", true)?;
     Ok(())
 }
 

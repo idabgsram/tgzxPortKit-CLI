@@ -184,3 +184,19 @@ fn subtree_lists_path_and_descendants() {
     let got: Vec<String> = ws.subtree("a").unwrap().into_iter().map(|e| e.path).collect();
     assert_eq!(got, ["a", "a/b", "a/c"]);
 }
+
+#[test]
+fn case_sibling_paths_are_separate() {
+    let t = tempfile::tempdir().unwrap();
+    let mut w = Workspace::create(&t.path().join("ws")).unwrap();
+    for (p, k) in [("a", Kind::Dir), ("a/app", Kind::Dir), ("a/app/x", Kind::File), ("a/App", Kind::Dir), ("a/App/y", Kind::File), ("a/foo", Kind::Dir), ("a/Foo", Kind::Dir), ("a/Foo/z", Kind::File)] {
+        let e = w.default_entry(p, k).unwrap();
+        w.put(&e).unwrap();
+    }
+    w.remove_tree("a/App").unwrap();
+    assert!(w.get("a/app/x").unwrap().is_some(), "case sibling removed");
+    assert_eq!(w.subtree("a/app").unwrap().len(), 2);
+    assert_eq!(w.children("a").unwrap().len(), 3);
+    w.rename_tree("a/foo", "a/bar").unwrap();
+    assert!(w.get("a/Foo/z").unwrap().is_some(), "case sibling renamed");
+}

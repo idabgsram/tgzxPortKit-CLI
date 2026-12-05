@@ -223,8 +223,9 @@ fn chcon_r_recurses() {
         assert_eq!(e.xattrs["security.selinux"], b"u:object_r:x_file:s0\0", "{p}");
         assert_eq!((e.gid, e.mode), (2000, 0o700), "{p}");
     }
+    // coreutils -R defaults to -P: chcon/chown change the link itself, chmod skips it.
     let l = get(&t, 0, "d/l");
-    assert_eq!((l.xattrs["security.selinux"].as_slice(), l.gid, l.mode), (SYS, 0, 0o777));
+    assert_eq!((l.xattrs["security.selinux"].as_slice(), l.gid, l.mode), (&b"u:object_r:x_file:s0\0"[..], 2000, 0o777));
     assert_eq!(get(&t, 0, "e").xattrs["security.selinux"], SYS);
 }
 
@@ -397,4 +398,32 @@ fn cp_p_keeps_mtime_nsec_and_touch_resets_it() {
     assert_eq!((b.mtime, b.mtime_nsec), (1_234, 5));
     assert_eq!(a.mtime_nsec, 0);
     assert_ne!(a.mtime, 1_234);
+}
+
+#[test]
+fn cp_symlink_over_directory_is_refused() {
+    let t = setup(2);
+    add(&t, 0, ent("vendor", Kind::Dir, 0o755, 0, 0, SYS), b"");
+    add(&t, 0, ent("vendor/etc", Kind::Dir, 0o755, 0, 0, SYS), b"");
+    add(&t, 0, ent("vendor/etc/important.xml", Kind::File, 0o644, 0, 0, SYS), b"keep");
+    add(&t, 1, link("vendor", "/vendor", 0o777), b"");
+    let r = run(&t, "cp -rf $2/vendor $1/\n");
+    assert!(r.error.is_some() || !r.warnings.is_empty(), "cp must fail");
+    assert_eq!(get(&t, 0, "vendor").kind, Kind::Dir);
+    assert_eq!(fs::read(host(&t, 0, "vendor/etc/important.xml")).unwrap(), b"keep");
+    get(&t, 0, "vendor/etc/important.xml");
+}
+
+#[test]
+fn mv_over_non_empty_directory_is_refused() {
+    let t = setup(1);
+    for d in ["m1", "m1/x", "m2", "m2/x"] {
+        add(&t, 0, ent(d, Kind::Dir, 0o755, 0, 0, SYS), b"");
+    }
+    add(&t, 0, ent("m2/x/file", Kind::File, 0o644, 0, 0, SYS), b"data");
+    let r = run(&t, "mv $1/m1/x $1/m2/\n");
+    assert!(r.error.is_some() || !r.warnings.is_empty(), "mv must fail");
+    assert_eq!(fs::read(host(&t, 0, "m2/x/file")).unwrap(), b"data");
+    get(&t, 0, "m2/x/file");
+    get(&t, 0, "m1/x");
 }
