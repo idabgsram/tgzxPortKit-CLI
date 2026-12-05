@@ -351,3 +351,12 @@ fn workspace_dir_outside_tree_is_scratch() {
     assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
     assert!(t.ws.join("meta.db").exists());
 }
+
+#[test]
+fn sed_deletes_one_hal_block_of_a_vintf_manifest() {
+    let t = setup();
+    let hal = |n: &str| format!("    <hal format=\"hidl\">\n        <name>{n}</name>\n        <version>1.2</version>\n    </hal>\n");
+    t.put("m.xml", format!("<manifest>\n{}{}{}</manifest>\n", hal("a.b"), hal("android.hardware.nfc"), hal("c.d")).as_bytes());
+    t.ok("sed -i '/<hal format=\"hidl\">/{N;/<name>android\\.hardware\\.nfc<\\/name>/{:a;N;/<\\/hal>/!ba;d}}' $1/m.xml\n");
+    assert_eq!(t.read("m.xml"), format!("<manifest>\n{}{}</manifest>\n", hal("a.b"), hal("c.d")));
+}
