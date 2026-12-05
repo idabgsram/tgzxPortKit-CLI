@@ -5,6 +5,9 @@
 //! only in `meta.db`, so a workspace works on any host without root.
 
 mod db;
+mod extract;
+
+pub use extract::{extract_image, extract_image_checked, extract_tree, host_is_case_insensitive, host_name_problems, ExtractStats};
 
 use rusqlite::{params, Connection};
 use std::collections::BTreeMap;
