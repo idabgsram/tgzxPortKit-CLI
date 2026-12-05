@@ -115,6 +115,9 @@ pub fn lpmake(args: &LpMakeArgs, output: &Path) -> FsResult<()> {
         let first_extent_index = extents.len() as u32;
         let num_extents = if lp.size > 0 { 1u32 } else { 0u32 };
         if lp.size > 0 {
+            // Like AOSP liblp, every extent starts on the 1 MiB alignment.
+            let align_sectors = align / 512;
+            sector_cursor = sector_cursor.div_ceil(align_sectors) * align_sectors;
             let num_sectors = lp.size / 512;
             extents.push(LpMetadataExtent {
                 num_sectors,
@@ -278,43 +281,48 @@ fn write_sparse_super(
         sp.block(&block, true)?;
     }
 
-    // Partitions are laid out back to back from data_start.
+    // Each extent goes at its target sector; gaps between extents are DONT_CARE.
+    let mut cursor = data_start / BS;
     let mut buf = vec![0u8; 4 << 20];
     for p in partitions {
-        let extent_blocks: u64 = (0..p.num_extents)
-            .filter_map(|i| extents.get((p.first_extent_index + i) as usize))
-            .map(|ext| ext.size_bytes() / BS)
-            .sum();
-        let Some(img_path) = args.images.get(&p.name) else {
-            sp.dont_care(extent_blocks as u32)?;
-            continue;
-        };
-        let mut src = crate::sparse::RawView::open(img_path)?;
-        let len = src.len();
-        let mut off = 0u64;
-        while off < len {
-            let n = ((len - off) as usize).min(buf.len());
-            src.read_at(off, &mut buf[..n])?;
-            let padded = n.div_ceil(BS as usize) * BS as usize;
-            buf[n..padded].fill(0);
-            // Zero blocks inside a partition stay FILL(0) so its size survives unsparsing.
-            for b in buf[..padded].chunks(BS as usize) {
-                sp.block(b, false)?;
+        let mut src = args.images.get(&p.name).map(|i| crate::sparse::RawView::open(i)).transpose()?;
+        let mut img_off = 0u64;
+        for ext in (0..p.num_extents).filter_map(|i| extents.get((p.first_extent_index + i) as usize)) {
+            let start = ext.target_data * 512 / BS;
+            if start > cursor {
+                sp.dont_care((start - cursor) as u32)?;
+                cursor = start;
             }
-            off += n as u64;
-        }
-        let img_blocks = len.div_ceil(BS);
-        if extent_blocks > img_blocks {
-            sp.fill(0, (extent_blocks - img_blocks) as u32)?;
+            let blocks = ext.size_bytes() / BS;
+            let Some(src) = src.as_mut() else {
+                sp.dont_care(blocks as u32)?;
+                cursor += blocks;
+                continue;
+            };
+            let end = (img_off + blocks * BS).min(src.len());
+            let mut written = 0u64;
+            while img_off < end {
+                let n = ((end - img_off) as usize).min(buf.len());
+                src.read_at(img_off, &mut buf[..n])?;
+                let padded = n.div_ceil(BS as usize) * BS as usize;
+                buf[n..padded].fill(0);
+                // Zero blocks inside a partition stay FILL(0) so its size survives unsparsing.
+                for b in buf[..padded].chunks(BS as usize) {
+                    sp.block(b, false)?;
+                }
+                img_off += n as u64;
+                written += (padded as u64) / BS;
+            }
+            if blocks > written {
+                sp.fill(0, (blocks - written) as u32)?;
+            }
+            img_off = img_off.max(img_off.div_ceil(BS) * BS);
+            cursor += blocks;
         }
     }
 
-    let used = data_start / BS + partitions.iter()
-        .flat_map(|p| (0..p.num_extents).filter_map(move |i| extents.get((p.first_extent_index + i) as usize)))
-        .map(|e| e.size_bytes() / BS)
-        .sum::<u64>();
-    if (total_blocks as u64) > used {
-        sp.dont_care((total_blocks as u64 - used) as u32)?;
+    if (total_blocks as u64) > cursor {
+        sp.dont_care((total_blocks as u64 - cursor) as u32)?;
     }
     sp.finish(total_blocks)?;
     pending.commit(output)

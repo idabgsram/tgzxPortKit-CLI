@@ -210,3 +210,32 @@ fn lpmake_names_the_super_block_device() {
     assert_eq!(m.block_devices.len(), 1);
     assert_eq!(m.block_devices[0].partition_name, "super_b");
 }
+
+#[test]
+fn lpmake_aligns_every_extent_to_1mib() {
+    // Sizes that are 4 KiB multiples but not MiB multiples, as filesystem images are.
+    let t = tempfile::tempdir().unwrap();
+    let sup = t.path().join("super.img");
+    let sizes = [("a", 3 * MIB + 4096), ("b", 5 * 4096), ("c", MIB + 256 * 1024)];
+    let a = LpMakeArgs {
+        device_size: 32 * MIB,
+        metadata_size: 65536,
+        metadata_slots: 3,
+        sparse: false,
+        virtual_ab: false,
+        groups: vec![LpGroup { name: "main".into(), max_size: 0 }],
+        partitions: sizes
+            .iter()
+            .map(|(n, s)| LpPartition { name: n.to_string(), readonly: true, size: *s, group: "main".into() })
+            .collect(),
+        images: HashMap::new(),
+        super_name: "super".into(),
+    };
+    lpmake(&a, &sup).unwrap();
+    let m = tgzx_fs::lp::open_super_img(&sup).unwrap();
+    assert_eq!(m.extents.len(), 3);
+    for (e, (_, s)) in m.extents.iter().zip(sizes) {
+        assert_eq!(e.target_data % 2048, 0, "extent at sector {} is not 1 MiB aligned", e.target_data);
+        assert_eq!(e.num_sectors * 512, s);
+    }
+}
