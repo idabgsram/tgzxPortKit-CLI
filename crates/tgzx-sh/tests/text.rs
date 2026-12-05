@@ -41,6 +41,7 @@ impl T {
             resources: vec![self.root.join("res")],
             scratch: self.root.join("scratch"),
             env: vec![],
+            aliases: vec![],
         };
         let args = [self.tree().to_string_lossy().into_owned(), self.root.join("res").to_string_lossy().into_owned()];
         run_script(&s, &args, &opts).unwrap()

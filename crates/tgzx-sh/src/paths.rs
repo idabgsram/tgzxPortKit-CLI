@@ -39,14 +39,17 @@ pub struct Roots {
     pub trees: Vec<PathBuf>,
     pub readonly: Vec<PathBuf>,
     pub scratch: PathBuf,
+    /// `(alias, real)` dirs: a path under `alias` stands for the same path under `real`.
+    pub aliases: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Roots {
-    pub fn new(workspaces: &[PathBuf], readonly: &[PathBuf], scratch: &Path) -> Self {
+    pub fn new(workspaces: &[PathBuf], readonly: &[PathBuf], scratch: &Path, aliases: &[(PathBuf, PathBuf)]) -> Self {
         Roots {
             trees: workspaces.iter().map(|w| absolute(&w.join("tree"))).collect(),
             readonly: readonly.iter().map(|r| absolute(r)).collect(),
             scratch: absolute(scratch),
+            aliases: aliases.iter().map(|(a, r)| (absolute(a), absolute(r))).collect(),
         }
     }
 
@@ -55,7 +58,10 @@ impl Roots {
         if p == "/dev/null" {
             return Ok(Resolved::DevNull);
         }
-        let full = normalize(&cwd.join(p));
+        let mut full = normalize(&cwd.join(p));
+        if let Some((rest, r)) = self.aliases.iter().find_map(|(a, r)| full.strip_prefix(a).ok().map(|x| (x.to_path_buf(), r))) {
+            full = r.join(rest);
+        }
         for (i, t) in self.trees.iter().enumerate() {
             if let Ok(rest) = full.strip_prefix(t) {
                 let rel: Vec<String> = rest.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();

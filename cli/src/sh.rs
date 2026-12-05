@@ -76,6 +76,7 @@ pub fn run(a: ShArgs, json_out: bool) -> Result<i32> {
         resources: a.resources,
         scratch: scratch.path().to_path_buf(),
         env: vec![],
+        aliases: vec![],
     };
     let r = run_script(&a.script, &a.args, &opts)?;
     if json_out {

@@ -29,6 +29,7 @@ fn run(e: &Env, script: &Path, resources: Vec<PathBuf>) -> RunReport {
         resources,
         scratch: e.root.join("scratch"),
         env: vec![],
+        aliases: vec![],
     };
     run_script(script, &[e.out.to_string_lossy().into_owned()], &opts).unwrap()
 }

@@ -196,7 +196,7 @@ pub fn run_script(script: &Path, args: &[String], opts: &RunOptions) -> Result<R
         wss.push(tgzx_workspace::Workspace::open(w).map_err(|e| ShError::Setup(format!("{}: {e}", w.display())))?);
     }
     let ctx = Arc::new(RunCtx {
-        roots: Roots::new(&opts.workspaces, &opts.resources, &opts.scratch),
+        roots: Roots::new(&opts.workspaces, &opts.resources, &opts.scratch, &opts.aliases),
         ws: Mutex::new(wss),
         script_roots,
         bin_dir: bin_dir.clone(),

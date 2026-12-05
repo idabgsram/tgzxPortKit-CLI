@@ -60,6 +60,33 @@ impl Runner {
     }
 }
 
+/// Old recipes reach other partitions as `$dir/../<p>_src`: each workspace dir gets a
+/// `<other workspace>` link to that workspace's tree, and the shell is told about them.
+fn sibling_links(workspaces: &[PathBuf]) -> PResult<Vec<(PathBuf, PathBuf)>> {
+    let mut out = Vec::new();
+    for w in workspaces {
+        for o in workspaces {
+            let Some(name) = o.file_name().filter(|_| o != w) else { continue };
+            let link = w.join(name);
+            if std::fs::symlink_metadata(&link).is_err() {
+                link_dir(&Path::new("..").join(name).join("tree"), &link).map_err(|err| PError::Io { path: link.clone(), err })?;
+            }
+            out.push((link, Layout::tree(o)));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(target, link)
+}
+
 struct Arg(String);
 fn a(p: &Path) -> Arg {
     Arg(p.to_string_lossy().into_owned())
@@ -82,12 +109,14 @@ pub fn run_all(r: &Recipe, inp: &Inputs, l: &Layout, tools: &Path, scratch: &Pat
         }
     }
     workspaces.sort();
+    let aliases = sibling_links(&workspaces)?;
     let opts = RunOptions {
         cwd: r.resources.parent().unwrap_or(&r.resources).to_path_buf(),
         workspaces,
         resources: vec![r.resources.clone(), tools.to_path_buf()],
         scratch: scratch.to_path_buf(),
         env: vec![],
+        aliases,
     };
     let mut x = Runner { opts, runs: Vec::new() };
 

@@ -65,9 +65,13 @@ fn link(path: &str, target: &str, mode: u16) -> Entry {
 }
 
 fn run(t: &T, script: &str) -> RunReport {
+    let args: Vec<String> = (0..t.ws.len()).map(|i| tree(t, i)).collect();
+    run_with(t, script, args, vec![])
+}
+
+fn run_with(t: &T, script: &str, mut args: Vec<String>, aliases: Vec<(PathBuf, PathBuf)>) -> RunReport {
     let s = t.root.join("s.sh");
     fs::write(&s, script).unwrap();
-    let mut args: Vec<String> = (0..t.ws.len()).map(|i| tree(t, i)).collect();
     args.push(t.res.to_string_lossy().into_owned());
     let opts = RunOptions {
         cwd: t.root.clone(),
@@ -75,8 +79,25 @@ fn run(t: &T, script: &str) -> RunReport {
         resources: vec![t.res.clone()],
         scratch: t.root.join("scratch"),
         env: vec![],
+        aliases,
     };
     run_script(&s, &args, &opts).unwrap()
+}
+
+/// In every workspace dir, a `ws<j>` symlink to each other workspace's tree, as the
+/// pipeline lays them out so `$dir/../ws<j>` reaches a sibling partition.
+fn siblings(t: &T) -> Vec<(PathBuf, PathBuf)> {
+    let mut al = Vec::new();
+    for (i, w) in t.ws.iter().enumerate() {
+        for (j, o) in t.ws.iter().enumerate() {
+            if i != j {
+                let a = w.join(format!("ws{j}"));
+                std::os::unix::fs::symlink(format!("../ws{j}/tree"), &a).unwrap();
+                al.push((a, o.join("tree")));
+            }
+        }
+    }
+    al
 }
 
 fn ok(r: &RunReport) {
@@ -426,4 +447,25 @@ fn mv_over_non_empty_directory_is_refused() {
     assert_eq!(fs::read(host(&t, 0, "m2/x/file")).unwrap(), b"data");
     get(&t, 0, "m2/x/file");
     get(&t, 0, "m1/x");
+}
+
+#[test]
+fn sibling_aliases_reach_other_workspaces() {
+    let t = setup(2);
+    add(&t, 1, ent("etc", Kind::Dir, 0o755, 0, 0, VND), b"");
+    let prop = ent("etc/build.prop", Kind::File, 0o600, 0, 0, VND);
+    add(&t, 1, prop.clone(), b"ro.x=1\n");
+    let al = siblings(&t);
+    let r = run_with(
+        &t,
+        "cp -a \"$1/../ws1/etc/build.prop\" \"$1/\"\necho y > \"$1/../ws1/etc/new\"\nmkdir -p \"$1/../apktool\"\necho x > \"$1/../apktool/f\"\n",
+        vec![tree(&t, 0)],
+        al,
+    );
+    ok(&r);
+    assert_eq!(meta(&get(&t, 0, "build.prop")), meta(&prop));
+    assert_eq!(fs::read(host(&t, 0, "build.prop")).unwrap(), b"ro.x=1\n");
+    // Redirects write the host file; the workspace picks it up when it is reconciled.
+    assert_eq!(fs::read_to_string(t.ws[1].join("tree/etc/new")).unwrap(), "y\n");
+    assert_eq!(fs::read_to_string(t.ws[0].join("apktool/f")).unwrap(), "x\n");
 }

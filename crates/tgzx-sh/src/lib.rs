@@ -27,6 +27,9 @@ pub struct RunOptions {
     pub scratch: PathBuf,
     /// Extra environment variables for the script.
     pub env: Vec<(String, String)>,
+    /// `(alias, real)`: a host symlink scripts may go through to reach a real dir, such
+    /// as `<workspace>/<other>` pointing at another workspace's tree.
+    pub aliases: Vec<(PathBuf, PathBuf)>,
 }
 
 /// One problem found while running, with its location.

@@ -70,3 +70,16 @@ fn failing_script_stops_make() {
     let log = std::fs::read_to_string(work.join("system_build/tree/order.log")).unwrap();
     assert!(!log.contains("system.dev.sh"), "nothing after the failing script runs");
 }
+
+#[test]
+fn scripts_reach_sibling_partitions_through_dotdot() {
+    // Old recipes read other partitions as `$sourceDir/../<p>_src` and use
+    // `$projectDir/../<tool dir>` as scratch.
+    let body = "cp -a \"$2/../system_src/system/build.prop\" \"$1/from_system\"\n\
+                mkdir -p \"$1/../apktool\"\necho x > \"$1/../apktool/f\"\n";
+    let (_t, work, out) = setup(&[("sources/rom/vendor.sh", body)]);
+    out.unwrap();
+    let got = std::fs::read_to_string(work.join("vendor_build/tree/from_system")).unwrap();
+    assert!(got.contains("ro.build.version.sdk=36"), "{got}");
+    assert_eq!(std::fs::read_to_string(work.join("vendor_build/apktool/f")).unwrap(), "x\n");
+}

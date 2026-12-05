@@ -47,6 +47,7 @@ fn real_recipe_run() {
         resources: vec![res.clone(), tools.clone()],
         scratch: work.join("scratch"),
         env: vec![],
+        aliases: vec![],
     };
     let args: Vec<String> = [build.join("tree"), src.join("tree"), recipe.clone()]
         .iter()
