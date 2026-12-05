@@ -60,7 +60,7 @@ impl ErofsImage {
 
         // Symlink target
         let symlink_target = if inode.is_symlink() && inode.size > 0 && inode.size <= 4096 {
-            self.read_file_by_nid(nid)
+            self.read_file(nid)
                 .ok()
                 .map(|d| {
                     let end = d.iter().position(|&b| b == 0).unwrap_or(d.len());
@@ -72,7 +72,7 @@ impl ErofsImage {
 
         let mut children = Vec::new();
         if inode.is_dir() && depth < 64 {
-            if let Ok(dir_data) = self.read_file_by_nid(nid) {
+            if let Ok(dir_data) = self.read_file(nid) {
                 if let Ok(dir_entries) = parse_dir_entries(&dir_data, self.superblock.block_size, inode.size) {
                     for entry in dir_entries {
                         match self.build_node(entry.nid, entry.name, path.clone(), depth + 1) {
@@ -110,23 +110,32 @@ impl ErofsImage {
 
     /// Read file content by NID
     pub fn read_file(&self, nid: u64) -> FsResult<Vec<u8>> {
-        self.read_file_by_nid(nid)
+        let mut out = Vec::new();
+        self.read_file_to(nid, &mut out)?;
+        Ok(out)
     }
 
-    fn read_file_by_nid(&self, nid: u64) -> FsResult<Vec<u8>> {
+    /// Size in bytes of the file `nid`.
+    pub fn file_size(&self, nid: u64) -> FsResult<u64> {
+        Ok(Inode::parse(&self.data, nid, &self.superblock)?.size)
+    }
+
+    /// Streams the file's content into `out` (one pcluster at a time for compressed files);
+    /// returns bytes written.
+    pub fn read_file_to(&self, nid: u64, out: &mut dyn std::io::Write) -> FsResult<u64> {
         let data = &*self.data;
         let inode = Inode::parse(data, nid, &self.superblock)?;
         let layout = inode.data_layout();
 
         match layout {
             EROFS_INODE_FLAT_PLAIN => {
-                read_flat_plain(data, &inode, &self.superblock)
+                read_flat_plain(data, &inode, &self.superblock, out)
             }
             EROFS_INODE_FLAT_INLINE => {
-                read_flat_inline(data, &inode, &self.superblock)
+                read_flat_inline(data, &inode, &self.superblock, out)
             }
             EROFS_INODE_COMPRESSED_FULL | EROFS_INODE_COMPRESSED_COMPACT => {
-                read_compressed(data, &inode, &self.superblock)
+                read_compressed(data, &inode, &self.superblock, out)
             }
             EROFS_INODE_CHUNK_BASED => {
                 Err(FsError::UnsupportedFeature("EROFS chunk-based layout not yet supported".into()))
@@ -158,81 +167,58 @@ impl ErofsImage {
 }
 
 /// Read FLAT_PLAIN: data is in consecutive blocks starting at i_u
-fn read_flat_plain(data: &[u8], inode: &Inode, sb: &Superblock) -> FsResult<Vec<u8>> {
+fn read_flat_plain(data: &[u8], inode: &Inode, sb: &Superblock, out: &mut dyn std::io::Write) -> FsResult<u64> {
     let size = inode.size as usize;
     if size == 0 {
-        return Ok(Vec::new());
+        return Ok(0);
     }
-
-    let blkaddr = inode.i_u as usize;
-    let offset = blkaddr * sb.block_size as usize;
-
+    let offset = inode.i_u as usize * sb.block_size as usize;
     if offset + size > data.len() {
-        return Err(FsError::OutOfBounds {
-            offset: (offset + size) as u64,
-            size: data.len() as u64,
-        });
+        return Err(FsError::OutOfBounds { offset: (offset + size) as u64, size: data.len() as u64 });
     }
-
-    Ok(data[offset..offset + size].to_vec())
+    out.write_all(&data[offset..offset + size])?;
+    Ok(size as u64)
 }
 
 /// Read FLAT_INLINE: bulk data in consecutive blocks (i_u), tail inline after inode+xattrs.
 ///
-/// For a file of size S with block_size B:
-///   - bulk_blocks = S / B  (integer division)  → at blkaddr i_u
-///   - tail_size   = S % B                       → inline after inode
-///
-/// If S < B, then bulk_blocks = 0 and everything is inline.
-fn read_flat_inline(data: &[u8], inode: &Inode, sb: &Superblock) -> FsResult<Vec<u8>> {
+/// For a file of size S with block_size B: bulk = S / B blocks at i_u, tail = S % B bytes
+/// inline after the inode. If S < B everything is inline.
+fn read_flat_inline(data: &[u8], inode: &Inode, sb: &Superblock, out: &mut dyn std::io::Write) -> FsResult<u64> {
     let size = inode.size as usize;
     if size == 0 {
-        return Ok(Vec::new());
+        return Ok(0);
     }
-
     let block_size = sb.block_size as usize;
-    let bulk_blocks = size / block_size;
+    let bulk_size = size / block_size * block_size;
     let tail_size = size % block_size;
 
-    let mut result = Vec::with_capacity(size);
-
-    // Read bulk blocks (from i_u)
-    if bulk_blocks > 0 {
-        let blkaddr = inode.i_u as usize;
-        let bulk_offset = blkaddr * block_size;
-        let bulk_size = bulk_blocks * block_size;
-
+    if bulk_size > 0 {
+        let bulk_offset = inode.i_u as usize * block_size;
         if bulk_offset + bulk_size > data.len() {
             return Err(FsError::OutOfBounds {
                 offset: (bulk_offset + bulk_size) as u64,
                 size: data.len() as u64,
             });
         }
-        result.extend_from_slice(&data[bulk_offset..bulk_offset + bulk_size]);
+        out.write_all(&data[bulk_offset..bulk_offset + bulk_size])?;
     }
-
-    // Read tail inline data
     if tail_size > 0 {
         let inline_offset = inode.inline_data_offset(sb);
-
         if inline_offset + tail_size > data.len() {
             return Err(FsError::OutOfBounds {
                 offset: (inline_offset + tail_size) as u64,
                 size: data.len() as u64,
             });
         }
-        result.extend_from_slice(&data[inline_offset..inline_offset + tail_size]);
-    } else if bulk_blocks == 0 {
-        // size > 0 but no bulk and no tail — shouldn't happen, but safety check
-        return Ok(Vec::new());
+        out.write_all(&data[inline_offset..inline_offset + tail_size])?;
     }
-
-    Ok(result)
+    Ok(size as u64)
 }
 
 /// Read compressed data (LZ4) via the z_erofs cluster index.
-fn read_compressed(data: &[u8], inode: &Inode, sb: &Superblock) -> FsResult<Vec<u8>> {
-    read_compressed_impl(data, inode, sb)
+fn read_compressed(data: &[u8], inode: &Inode, sb: &Superblock, out: &mut dyn std::io::Write) -> FsResult<u64> {
+    read_compressed_impl(data, inode, sb, out)
 }
 
 /// LZ4 block decompressor equivalent to C `LZ4_decompress_safe`.
@@ -355,16 +341,16 @@ fn erofs_lz4_decompress(src: &[u8], uncompressed_size: usize, lz4_0padding: bool
     }
 }
 
-fn read_compressed_impl(data: &[u8], inode: &Inode, sb: &Superblock) -> FsResult<Vec<u8>> {
+fn read_compressed_impl(data: &[u8], inode: &Inode, sb: &Superblock, out: &mut dyn std::io::Write) -> FsResult<u64> {
     let size = inode.size as usize;
     if size == 0 {
-        return Ok(Vec::new());
+        return Ok(0);
     }
 
     let layout = inode.data_layout();
     match layout {
-        EROFS_INODE_COMPRESSED_FULL => read_compressed_full(data, inode, sb),
-        EROFS_INODE_COMPRESSED_COMPACT => read_compressed_compact(data, inode, sb),
+        EROFS_INODE_COMPRESSED_FULL => read_compressed_full(data, inode, sb, out),
+        EROFS_INODE_COMPRESSED_COMPACT => read_compressed_compact(data, inode, sb, out),
         _ => Err(FsError::UnsupportedFeature(
             format!("Unknown compressed layout: {layout}")
         )),
@@ -380,6 +366,10 @@ struct MapHeader {
     big_pcluster: bool,
     /// Algorithm for HEAD2 lclusters (high nibble of h_algorithmtype).
     head2_algorithm: u8,
+    /// ztailpacking: size of the last pcluster stored inline after the index (0 = none).
+    idata_size: usize,
+    /// Uncompressed pclusters are rotated by their in-block offset.
+    interlaced: bool,
 }
 
 fn parse_map_header(data: &[u8], inode: &Inode, sb: &Superblock) -> FsResult<MapHeader> {
@@ -395,12 +385,22 @@ fn parse_map_header(data: &[u8], inode: &Inode, sb: &Superblock) -> FsResult<Map
     if head1 != Z_EROFS_COMPRESSION_LZ4 {
         return Err(FsError::UnsupportedFeature(format!("EROFS compression algorithm {head1}")));
     }
+    if advise & Z_EROFS_ADVISE_FRAGMENT_PCLUSTER != 0 {
+        return Err(FsError::UnsupportedFeature("EROFS fragments (packed inode)".into()));
+    }
+    let idata_size = if advise & Z_EROFS_ADVISE_INLINE_PCLUSTER != 0 {
+        le_u16(data, off + 2) as usize
+    } else {
+        0
+    };
     Ok(MapHeader {
         off,
         advise,
         lclusterbits: sb.blkszbits as u32 + (clusterbits & 0x0F) as u32,
-        big_pcluster: (advise & Z_EROFS_ADVISE_BIG_PCLUSTER_1) != 0,
+        big_pcluster: (advise & (Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2)) != 0,
         head2_algorithm: algorithmtype >> 4,
+        idata_size,
+        interlaced: advise & Z_EROFS_ADVISE_INTERLACED_PCLUSTER != 0,
     })
 }
 
@@ -409,7 +409,7 @@ fn parse_map_header(data: &[u8], inode: &Inode, sb: &Superblock) -> FsResult<Map
 /// Each `z_erofs_lcluster_index` is { di_advise: u16, di_clusterofs: u16, di_u: u32 } where
 /// di_u is the HEAD's blkaddr or, for NONHEAD, delta[0]/delta[1] (erofs-utils lib/zmap.c,
 /// `z_erofs_load_full_lcluster`, Apache-2.0 option).
-fn read_compressed_full(data: &[u8], inode: &Inode, sb: &Superblock) -> FsResult<Vec<u8>> {
+fn read_compressed_full(data: &[u8], inode: &Inode, sb: &Superblock, out: &mut dyn std::io::Write) -> FsResult<u64> {
     let size = inode.size as usize;
     let h = parse_map_header(data, inode, sb)?;
     let lcluster_size = 1usize << h.lclusterbits;
@@ -443,7 +443,7 @@ fn read_compressed_full(data: &[u8], inode: &Inode, sb: &Superblock) -> FsResult
         }
     };
 
-    decode_extents(data, sb, size, &h, totalidx, &load)
+    decode_extents(data, sb, size, &h, totalidx, &load, idx_end, out)
 }
 
 /// Result of loading a single compact lcluster entry.
@@ -602,7 +602,7 @@ fn load_compact_lcluster(
 /// Follows erofs-utils lib/zmap.c (`z_erofs_load_compact_lcluster`) and
 /// `z_erofs_map_blocks_fo` logic to iterate through logical clusters,
 /// resolve HEAD entries via lookback, and decompress each physical extent.
-fn read_compressed_compact(data: &[u8], inode: &Inode, sb: &Superblock) -> FsResult<Vec<u8>> {
+fn read_compressed_compact(data: &[u8], inode: &Inode, sb: &Superblock, out: &mut dyn std::io::Write) -> FsResult<u64> {
     let size = inode.size as usize;
     let h = parse_map_header(data, inode, sb)?;
     let lcluster_size = 1usize << h.lclusterbits;
@@ -635,7 +635,31 @@ fn read_compressed_compact(data: &[u8], inode: &Inode, sb: &Superblock) -> FsRes
         )
     };
 
-    decode_extents(data, sb, size, &h, totalidx, &load)
+    // ztailpacking data follows the pack (group) that holds the last lcluster.
+    let idata_off = {
+        let lcn = totalidx - 1;
+        let (mut pos, mut rem, shift);
+        pos = ebase;
+        rem = lcn;
+        if rem < compacted_4b_initial {
+            shift = 2;
+        } else {
+            pos += compacted_4b_initial * 4;
+            rem -= compacted_4b_initial;
+            if rem < compacted_2b {
+                shift = 1;
+            } else {
+                pos += compacted_2b * 2;
+                rem -= compacted_2b;
+                shift = 2;
+            }
+        }
+        pos += rem << shift;
+        let group_bytes = (if shift == 2 { 2usize } else { 16 }) << shift;
+        pos / group_bytes * group_bytes + group_bytes
+    };
+
+    decode_extents(data, sb, size, &h, totalidx, &load, idata_off, out)
 }
 
 /// Turn per-lcluster records into extents and decode them, following the
@@ -649,7 +673,9 @@ fn decode_extents(
     h: &MapHeader,
     totalidx: usize,
     load: &dyn Fn(usize) -> CompactLcluster,
-) -> FsResult<Vec<u8>> {
+    idata_off: usize,
+    out: &mut dyn std::io::Write,
+) -> FsResult<u64> {
     let block_size = sb.block_size as usize;
     let lcluster_size = 1usize << h.lclusterbits;
 
@@ -701,17 +727,26 @@ fn decode_extents(
         });
     }
 
-    let mut result = Vec::with_capacity(size);
-    for ext in &extents {
-        if ext.logical_start > result.len() {
+    // The tail extent is the one holding the file's last byte (a zero-length head at EOF
+    // may follow it).
+    let tail_idx = extents.iter().rposition(|e| e.logical_start < size);
+    let mut written = 0usize;
+    for (i, ext) in extents.iter().enumerate() {
+        if ext.logical_start > written {
             return Err(FsError::UnsupportedFeature("EROFS extent gap".into()));
         }
-        let ext_len = ext.logical_end.saturating_sub(ext.logical_start);
+        let ext_end = ext.logical_end.min(size);
+        let ext_len = ext_end.saturating_sub(ext.logical_start);
         if ext_len == 0 {
             continue;
         }
-        let phys_offset = ext.pblk as usize * block_size;
-        let phys_size = ext.compressed_blocks as usize * block_size;
+        // ztailpacking: the last extent's pcluster lives inline in the metadata.
+        let is_tail = Some(i) == tail_idx && h.idata_size > 0;
+        let (phys_offset, phys_size) = if is_tail {
+            (idata_off, h.idata_size)
+        } else {
+            (ext.pblk as usize * block_size, ext.compressed_blocks as usize * block_size)
+        };
         if phys_offset >= data.len() {
             return Err(FsError::OutOfBounds { offset: phys_offset as u64, size: data.len() as u64 });
         }
@@ -723,21 +758,39 @@ fn decode_extents(
                 .map_err(|e| FsError::UnsupportedFeature(
                     format!("LZ4 decompression failed at pblk {}: {e}", ext.pblk)
                 ))?;
-            result.extend_from_slice(&decompressed);
+            if decompressed.len() != ext_len {
+                return Err(FsError::InvalidFormat(format!(
+                    "EROFS pcluster at pblk {} decoded to {} of {ext_len} bytes",
+                    ext.pblk, decompressed.len()
+                )));
+            }
+            out.write_all(&decompressed)?;
         } else {
-            let read_len = ext_len;
-            if phys_offset + read_len > data.len() {
+            // Plain pcluster. Interlaced: the block is rotated so that file offset `la`
+            // sits at in-block offset `la % block_size`.
+            let span = if is_tail { ext_len } else { phys_size.max(ext_len) };
+            if phys_offset + span > data.len() || (!is_tail && ext_len > phys_size) {
                 return Err(FsError::OutOfBounds {
-                    offset: (phys_offset + read_len) as u64,
+                    offset: (phys_offset + span) as u64,
                     size: data.len() as u64,
                 });
             }
-            result.extend_from_slice(&data[phys_offset..phys_offset + read_len]);
+            let blk = &data[phys_offset..phys_offset + span];
+            let shift = if h.interlaced && !is_tail { ext.logical_start % block_size } else { 0 };
+            if shift == 0 {
+                out.write_all(&blk[..ext_len])?;
+            } else {
+                let first = (block_size - shift).min(ext_len);
+                out.write_all(&blk[shift..shift + first])?;
+                out.write_all(&blk[..ext_len - first])?;
+            }
         }
+        written = ext_end;
     }
-
-    result.truncate(size);
-    Ok(result)
+    if written != size {
+        return Err(FsError::InvalidFormat(format!("EROFS extents cover {written} of {size} bytes")));
+    }
+    Ok(size as u64)
 }
 
 #[cfg(test)]

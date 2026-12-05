@@ -46,6 +46,8 @@ pub const S_IFIFO: u16 = 0x1000;
 
 // Feature flags
 pub const EROFS_FEATURE_INCOMPAT_ZERO_PADDING: u32 = 0x0001;
+/// Compression configs follow the superblock; same bit as BIG_PCLUSTER.
+pub const EROFS_FEATURE_INCOMPAT_COMPR_CFGS: u32 = 0x0002;
 pub const EROFS_FEATURE_COMPAT_SB_CHKSUM: u32 = 0x0001;
 pub const EROFS_FEATURE_COMPAT_MTIME: u32 = 0x0002;
 
@@ -60,6 +62,10 @@ pub const Z_EROFS_LI_D0_CBLKCNT: u16 = 1 << 11;
 // Compact index advise flags
 pub const Z_EROFS_ADVISE_COMPACTED_2B: u16 = 0x0001;
 pub const Z_EROFS_ADVISE_BIG_PCLUSTER_1: u16 = 0x0002;
+pub const Z_EROFS_ADVISE_BIG_PCLUSTER_2: u16 = 0x0004;
+pub const Z_EROFS_ADVISE_INLINE_PCLUSTER: u16 = 0x0008;
+pub const Z_EROFS_ADVISE_INTERLACED_PCLUSTER: u16 = 0x0010;
+pub const Z_EROFS_ADVISE_FRAGMENT_PCLUSTER: u16 = 0x0020;
 
 // Xattr name indices (same as ext4)
 pub const XATTR_INDEX_USER: u8 = 1;

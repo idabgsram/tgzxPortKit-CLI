@@ -12,14 +12,17 @@
 //! All xattrs are stored inline (xattr_blkaddr = 0, h_shared_count = 0).
 //! Small files (size < block_size) use FLAT_INLINE; larger use FLAT_PLAIN.
 //!
-//! When `compress=true`, regular files >= block_size use COMPRESSED_FULL layout
-//! with LZ4 block compression. Each logical cluster is compressed independently.
+//! When `compress=true`, regular files >= block_size use the COMPRESSED_FULL layout:
+//! the file is cut into 64 KiB pclusters, each LZ4-compressed on its own and stored
+//! right-aligned in as few blocks as it needs (big pclusters, ZERO_PADDING); pclusters
+//! that do not shrink are stored as PLAIN lclusters.
 
 use std::collections::HashMap;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::error::{FsError, FsResult};
-use crate::FileNode;
+use crate::{FileNode, FileSource};
 use super::types::*;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -43,14 +46,14 @@ impl ErofsBuilder {
         Self {
             block_size: 4096,
             timestamp: 1230768000, // 2009-01-01, reproducible
-            compress: false,       // flat layouts only for now
+            compress: false,
         }
     }
 
-    /// Build an EROFS image from a `FileNode` tree.
+    /// Build an EROFS image from a `FileNode` tree, with file content and xattrs from closures.
     ///
-    /// `read_file`  — given a node `id` (NID/inode), returns the file bytes.
-    /// `read_xattrs` — given a node `id`, returns the xattr map.
+    /// Thin adapter over [`build`](Self::build); each closure call returns a whole file, so
+    /// prefer `build` with a [`FileSource`] for large inputs.
     pub fn build_from_tree(
         &self,
         root: &FileNode,
@@ -58,9 +61,25 @@ impl ErofsBuilder {
         read_xattrs: impl Fn(u64) -> FsResult<HashMap<String, Vec<u8>>>,
         output: &Path,
     ) -> FsResult<()> {
-        let image = self.build_image(root, read_file, read_xattrs)?;
-        std::fs::write(output, &image)?;
-        Ok(())
+        struct Closures<F, X>(F, X);
+        impl<F, X> FileSource for Closures<F, X>
+        where
+            F: Fn(u64) -> FsResult<Vec<u8>>,
+            X: Fn(u64) -> FsResult<HashMap<String, Vec<u8>>>,
+        {
+            fn size(&self, id: u64) -> FsResult<u64> {
+                Ok((self.0)(id)?.len() as u64)
+            }
+            fn read_to(&self, id: u64, out: &mut dyn Write) -> FsResult<u64> {
+                let d = (self.0)(id)?;
+                out.write_all(&d)?;
+                Ok(d.len() as u64)
+            }
+            fn xattrs(&self, id: u64) -> FsResult<HashMap<String, Vec<u8>>> {
+                (self.1)(id)
+            }
+        }
+        self.build(root, &Closures(read_file, read_xattrs), output)
     }
 
     /// Build an EROFS image from an ext4 image's file tree (convenience wrapper).
@@ -70,36 +89,55 @@ impl ErofsBuilder {
         output: &Path,
     ) -> FsResult<()> {
         let tree = source.build_tree()?;
-        let read_file = |id: u64| -> FsResult<Vec<u8>> {
-            source.read_file(id as u32)
-        };
-        let read_xattrs = |id: u64| -> FsResult<HashMap<String, Vec<u8>>> {
-            source.read_xattrs(id as u32)
-        };
-        self.build_from_tree(&tree, read_file, read_xattrs, output)
+        self.build(&tree, source, output)
     }
 
-    /// Core builder — returns the raw image bytes.
-    fn build_image(
-        &self,
-        root: &FileNode,
-        read_file: impl Fn(u64) -> FsResult<Vec<u8>>,
-        read_xattrs: impl Fn(u64) -> FsResult<HashMap<String, Vec<u8>>>,
-    ) -> FsResult<Vec<u8>> {
-        let bs = self.block_size as usize;
+    /// Build an EROFS image of `root` into `output`.
+    ///
+    /// Two passes, bounded memory: pass 1 streams every file through the encoder into an
+    /// unnamed spill file next to `output`, keeping only offsets and the pcluster list per
+    /// node; pass 2 lays out the metadata (in memory) and writes metadata + spill ranges to
+    /// a temporary file that is renamed to `output` on success. On error `output` is not
+    /// created.
+    pub fn build(&self, root: &FileNode, src: &dyn FileSource, output: &Path) -> FsResult<()> {
+        let dir = match output.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        };
+        let spill_file = tempfile::tempfile_in(&dir)?;
+        let mut spill = Spill { w: BufWriter::with_capacity(1 << 20, spill_file), pos: 0 };
 
-        // ── Phase 1: flatten tree into a linear list ──────────────────────────
+        // ── Pass 1: collect nodes, stream file data into the spill file ──────
         let mut nodes: Vec<NodeInfo> = Vec::new();
-        collect_nodes(root, u64::MAX, &read_file, &read_xattrs, &mut nodes)?;
+        self.collect_nodes(root, u64::MAX, src, &mut spill, &mut nodes)?;
+        let mut spill_file = spill.w.into_inner().map_err(|e| FsError::Io(e.into_error()))?;
 
+        // ── Pass 2: layout, then write ───────────────────────────────────────
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        {
+            let mut out = BufWriter::with_capacity(1 << 20, tmp.as_file_mut());
+            self.layout_and_write(&mut nodes, &mut spill_file, &mut out)?;
+            out.flush()?;
+        }
+        tmp.as_file().sync_all()?;
+        tmp.persist(output).map_err(|e| FsError::Io(e.error))?;
+        Ok(())
+    }
+
+    fn layout_and_write(
+        &self,
+        nodes: &mut [NodeInfo],
+        spill: &mut std::fs::File,
+        out: &mut dyn Write,
+    ) -> FsResult<()> {
+        let bs = self.block_size as usize;
         let total_inos = nodes.len() as u64;
+        let has_compressed = nodes.iter().any(|n| n.pcls.is_some());
 
-        // ── Phase 1b: pre-compute directory data sizes (before NID assignment) ──
-        // Dir data size depends only on child count + name lengths, not on NIDs.
-        // Build a map of parent_src_id → Vec<(name, dirent_ft)> to avoid borrow conflicts.
+        // ── Phase 1b: directory data sizes (depend only on child names) ──────
         {
             let mut dir_child_names: HashMap<u64, Vec<(String, u8)>> = HashMap::new();
-            for info in &nodes {
+            for info in nodes.iter() {
                 if info.parent_src_id != u64::MAX {
                     dir_child_names
                         .entry(info.parent_src_id)
@@ -107,382 +145,381 @@ impl ErofsBuilder {
                         .push((info.name.clone(), info.dirent_file_type));
                 }
             }
-
-            for info in &mut nodes {
+            for info in nodes.iter_mut() {
                 if info.is_dir {
-                    // Build dummy dir block with nid=0 just to measure size
-                    let mut dummy_entries: Vec<(u64, String, u8)> = vec![
+                    let mut dummy: Vec<(u64, String, u8)> = vec![
                         (0, ".".to_string(), EROFS_FT_DIR),
                         (0, "..".to_string(), EROFS_FT_DIR),
                     ];
                     if let Some(children) = dir_child_names.get(&info.src_id) {
                         for (name, ft) in children {
-                            dummy_entries.push((0, name.clone(), *ft));
+                            dummy.push((0, name.clone(), *ft));
                         }
                     }
-                    let dummy_data = build_dir_block(&dummy_entries, bs);
-                    let dir_size = dummy_data.len();
-                    info.inline_tail_bytes = if dir_size < bs {
-                        dir_size
-                    } else {
-                        dir_size % bs
-                    };
+                    let dir_size = build_dir_block(&dummy, bs).len();
+                    info.inline_tail_bytes = if dir_size < bs { dir_size } else { dir_size % bs };
                 }
-            }
-        }
-
-        // ── Phase 1c: compress regular files if compress=true ────────────────
-        // Compress the entire file data as one LZ4 block. The compressed output
-        // becomes a single physical extent, with the first cluster as HEAD1 and
-        // remaining clusters as NONHEAD. This ensures the compressed data fills
-        // the physical extent exactly (no zero padding issues).
-        if self.compress {
-            for info in &mut nodes {
-                let is_reg = info.mode_file_type == S_IFREG;
-                let data_size = info.file_data.len();
-                if !is_reg || data_size < bs {
-                    continue;
-                }
-
-                let num_clusters = (data_size + bs - 1) / bs;
-                let compressed = lz4_flex::block::compress(&info.file_data);
-
-                if compressed.len() < data_size {
-                    let phys_blocks = ((compressed.len() + bs - 1) / bs) as u32;
-                    info.compressed_extent = Some(CompressedExtent {
-                        data: compressed,
-                        num_clusters,
-                        physical_blocks: phys_blocks,
-                        is_compressed: true,
-                    });
-                } else {
-                    // Compression not beneficial — store as PLAIN with full extent
-                    let phys_blocks = ((data_size + bs - 1) / bs) as u32;
-                    info.compressed_extent = Some(CompressedExtent {
-                        data: info.file_data.clone(),
-                        num_clusters,
-                        physical_blocks: phys_blocks,
-                        is_compressed: false,
-                    });
-                }
-
-                // Compute compression index size:
-                //   z_erofs_map_header (8 bytes) + 8 bytes padding + num_clusters * 8 bytes
-                let index_bytes = 8 + 8 + num_clusters * 8;
-                info.compress_index_bytes = index_bytes;
-                info.use_compressed = true;
-                info.inline_tail_bytes = 0;
             }
         }
 
         // ── Phase 2: assign NIDs ─────────────────────────────────────────────
-        // meta_blkaddr = 0  ➜  inode_offset(nid) = nid * 32
-        // Superblock occupies [1024, 1152), so the first usable slot is NID 36
-        // (36*32 = 1152).
-        //
-        // For each inode the slots consumed = ceil(inode_on_disk_size / 32).
-        // inode_on_disk_size for us = 64 (extended) + xattr_ibody + inline_tail (or compress_index),
-        // rounded up to slot boundary.
+        // meta_blkaddr = 0, so inode_offset(nid) = nid * 32. The superblock ends at 1152;
+        // with compression the LZ4 config record (2 + 14 bytes) follows it.
+        let meta_start = if has_compressed { EROFS_SUPER_OFFSET + 128 + 16 } else { EROFS_SUPER_OFFSET + 128 };
+        let mut next_nid = slots_needed(meta_start) as u64;
 
-        let first_nid: u64 = 36; // byte 1152
-        let mut next_nid = first_nid;
-
-        for info in &mut nodes {
+        for info in nodes.iter_mut() {
             info.nid = next_nid;
-
-            let meta_after_inode = if info.use_compressed {
-                // Compressed: inode + xattr ibody + compression index (8-byte aligned)
-                let base = 64 + info.xattr_ibody_bytes;
-                let aligned = (base + 7) & !7; // align to 8 bytes for z_erofs_map_header
+            let meta_after_inode = if let Some(pcls) = &info.pcls {
+                let lclusters: usize = pcls.iter().map(|p| p.lclusters() as usize).sum();
+                info.compress_index_bytes = 8 + 8 + lclusters * 8;
+                let aligned = (64 + info.xattr_ibody.len() + 7) & !7;
                 aligned + info.compress_index_bytes
             } else {
-                // Check if inline tail would cross a block boundary
                 let inode_byte = next_nid as usize * EROFS_INODE_SLOT_SIZE;
-                let inode_end = inode_byte + 64 + info.xattr_ibody_bytes + info.inline_tail_bytes;
-                let block_start = inode_byte / bs * bs;
-                let block_end = block_start + bs;
-
+                let inode_end = inode_byte + 64 + info.xattr_ibody.len() + info.inline_tail_bytes;
+                let block_end = inode_byte / bs * bs + bs;
                 if info.inline_tail_bytes > 0 && inode_end > block_end {
-                    // Would cross block boundary — disable inline, use FLAT_PLAIN
-                    info.inline_tail_bytes = 0;
+                    info.inline_tail_bytes = 0; // would cross a block boundary
                 }
-                64 + info.xattr_ibody_bytes + info.inline_tail_bytes
+                64 + info.xattr_ibody.len() + info.inline_tail_bytes
             };
-
-            let slots = slots_needed(meta_after_inode);
-            next_nid += slots as u64;
+            next_nid += slots_needed(meta_after_inode) as u64;
         }
 
-        // Fix up parent NIDs in the nodes list.
-        // Each node was assigned its own NID; now resolve parent→NID.
-        // We stored the source tree id in `src_id`; build a map src_id → assigned NID.
         let id_to_nid: HashMap<u64, u64> = nodes.iter().map(|n| (n.src_id, n.nid)).collect();
-
-        // Root's parent is itself
-        for info in &mut nodes {
-            if info.parent_src_id == u64::MAX {
-                info.parent_nid = info.nid; // root
+        for info in nodes.iter_mut() {
+            info.parent_nid = if info.parent_src_id == u64::MAX {
+                info.nid
             } else {
-                info.parent_nid = *id_to_nid.get(&info.parent_src_id).ok_or_else(|| {
+                *id_to_nid.get(&info.parent_src_id).ok_or_else(|| {
                     FsError::InvalidFormat(format!("parent src_id {} not found", info.parent_src_id))
-                })?;
-            }
+                })?
+            };
         }
 
-        // ── Phase 3: build actual directory data with correct NIDs ────────────
-        // Build children map keyed by parent NID
+        // ── Phase 3: directory data with real NIDs ───────────────────────────
         let mut dir_children: HashMap<u64, Vec<(u64, String, u8)>> = HashMap::new();
-        for info in &nodes {
+        for info in nodes.iter() {
             if info.parent_nid != info.nid {
-                // not the root's self-reference
                 dir_children
                     .entry(info.parent_nid)
                     .or_default()
                     .push((info.nid, info.name.clone(), info.dirent_file_type));
             }
         }
-
-        // Sort children by name (EROFS requires sorted directory entries)
         for entries in dir_children.values_mut() {
             entries.sort_by(|a, b| a.1.cmp(&b.1));
         }
-
-        for info in &mut nodes {
+        for info in nodes.iter_mut() {
             if info.is_dir {
-                let self_entry = (info.nid, ".".to_string(), EROFS_FT_DIR);
-                let parent_entry = (info.parent_nid, "..".to_string(), EROFS_FT_DIR);
-                let mut children_entries: Vec<(u64, String, u8)> = vec![self_entry, parent_entry];
+                let mut entries = vec![
+                    (info.nid, ".".to_string(), EROFS_FT_DIR),
+                    (info.parent_nid, "..".to_string(), EROFS_FT_DIR),
+                ];
                 if let Some(ch) = dir_children.get(&info.nid) {
-                    children_entries.extend(ch.iter().cloned());
+                    entries.extend(ch.iter().cloned());
                 }
-                info.dir_data = build_dir_block(&children_entries, bs);
-                info.file_data = info.dir_data.clone();
+                info.dir_data = build_dir_block(&entries, bs);
+                info.size = info.dir_data.len() as u64;
             }
         }
 
-        // ── Phase 4: determine metadata area end and assign data block addrs ──
-        // Metadata area ends at the first block boundary after all inode slots.
-        let meta_end_nid = next_nid;
-        let meta_end_byte = meta_end_nid as usize * EROFS_INODE_SLOT_SIZE;
-        let meta_blocks = (meta_end_byte + bs - 1) / bs;
-        let data_start_block = meta_blocks; // first block after metadata
+        // ── Phase 4: data block addresses (sequential, in node order) ────────
+        let meta_end_byte = next_nid as usize * EROFS_INODE_SLOT_SIZE;
+        let data_start_block = (meta_end_byte + bs - 1) / bs;
         let mut next_data_block = data_start_block;
 
-        for info in &mut nodes {
-            if info.use_compressed {
-                if let Some(ref ext) = info.compressed_extent {
-                    info.blkaddr = next_data_block as u32;
-                    next_data_block += ext.physical_blocks as usize;
-                }
+        for info in nodes.iter_mut() {
+            if let Some(pcls) = &info.pcls {
+                info.blkaddr = next_data_block as u32;
+                next_data_block += pcls.iter().map(|p| p.blocks() as usize).sum::<usize>();
                 info.use_inline = false;
                 continue;
             }
-
-            let data_size = info.file_data.len();
+            let data_size = info.size as usize;
             if data_size == 0 {
                 info.blkaddr = 0;
                 info.use_inline = false;
                 continue;
             }
-
-            let bulk_size = (data_size / bs) * bs; // bytes that go into full blocks
-            let tail_size = data_size % bs;        // bytes that go inline
-
+            let bulk_size = data_size / bs * bs;
+            let tail_size = data_size % bs;
             if bulk_size == 0 && info.inline_tail_bytes > 0 {
-                // Everything fits inline (file smaller than one block)
                 info.use_inline = true;
                 info.blkaddr = 0;
-            } else if bulk_size == 0 && info.inline_tail_bytes == 0 {
-                // Small file but inline was disabled (would cross block boundary)
-                // Must allocate a full data block
+            } else if bulk_size == 0 {
                 info.use_inline = false;
                 info.blkaddr = next_data_block as u32;
                 next_data_block += 1;
             } else {
-                // Has bulk blocks; tail (if any) goes inline only if inline_tail_bytes > 0
                 info.use_inline = tail_size > 0 && info.inline_tail_bytes > 0;
-                let needed_blocks = if info.use_inline {
-                    bulk_size / bs  // tail goes inline
-                } else {
-                    (data_size + bs - 1) / bs  // all data in blocks (incl. tail)
-                };
+                let needed = if info.use_inline { bulk_size / bs } else { (data_size + bs - 1) / bs };
                 info.blkaddr = next_data_block as u32;
-                next_data_block += needed_blocks;
+                next_data_block += needed;
             }
         }
-
         let total_data_blocks = next_data_block;
-        let image_size = total_data_blocks * bs;
-        let mut image = vec![0u8; image_size];
+        if total_data_blocks > u32::MAX as usize {
+            return Err(FsError::InvalidFormat("EROFS image exceeds 2^32 blocks".into()));
+        }
 
-        // ── Phase 5: write superblock ─────────────────────────────────────────
-        let root_nid = nodes[0].nid;
-        let has_compressed = nodes.iter().any(|n| n.use_compressed);
+        // ── Phase 5+6: metadata area (superblock, inodes, inline data) ───────
+        let mut meta = vec![0u8; data_start_block * bs];
         write_superblock(
-            &mut image,
-            root_nid as u16,
+            &mut meta,
+            nodes[0].nid as u16,
             total_inos,
             total_data_blocks as u32,
-            /*meta_blkaddr*/ 0,
-            /*xattr_blkaddr*/ 0,
+            0,
+            0,
             self.block_size,
             self.timestamp,
             has_compressed,
         );
+        if has_compressed {
+            // z_erofs_lz4_cfgs record: le16 size, then { max_distance, max_pclusterblks, reserved[10] }
+            let o = EROFS_SUPER_OFFSET + 128;
+            meta[o..o + 2].copy_from_slice(&14u16.to_le_bytes());
+            meta[o + 2..o + 4].copy_from_slice(&u16::MAX.to_le_bytes());
+            meta[o + 4..o + 6].copy_from_slice(&(PCLUSTER_LCLUSTERS as u16).to_le_bytes());
+        }
 
-        // ── Phase 6: write inodes + inline data ───────────────────────────────
-        for info in &nodes {
+        for info in nodes.iter() {
             let inode_off = info.nid as usize * EROFS_INODE_SLOT_SIZE;
-            let data_size = info.file_data.len();
-
-            if info.use_compressed {
-                let ext = info.compressed_extent.as_ref().unwrap();
-
-                // ── Compressed inode ──
+            if let Some(pcls) = &info.pcls {
+                let total_blocks: u32 = pcls.iter().map(|p| p.blocks()).sum();
                 write_extended_inode(
-                    &mut image,
-                    inode_off,
-                    EROFS_INODE_COMPRESSED_FULL,
-                    &info.mode_file_type,
-                    info.mode,
-                    data_size as u64, // i_size = uncompressed file size
-                    ext.physical_blocks, // i_u = total compressed block count
-                    info.uid,
-                    info.gid,
-                    self.timestamp,
-                    info.nlink,
-                    &info.xattr_ibody,
+                    &mut meta, inode_off, EROFS_INODE_COMPRESSED_FULL, &info.mode_file_type,
+                    info.mode, info.size, total_blocks, info.uid, info.gid, self.timestamp,
+                    info.nlink, &info.xattr_ibody,
                 );
-
-                // Write compression index after inode + xattr ibody, 8-byte aligned
-                let base_off = inode_off + 64 + info.xattr_ibody.len();
-                let aligned_off = (base_off + 7) & !7;
-
-                // z_erofs_map_header (8 bytes)
-                let map_hdr = &mut image[aligned_off..aligned_off + 8];
-                map_hdr[0..4].copy_from_slice(&0u32.to_le_bytes());
-                map_hdr[4..6].copy_from_slice(&0u16.to_le_bytes());
-                map_hdr[6] = Z_EROFS_COMPRESSION_LZ4;
-                map_hdr[7] = 0;
-
-                // 8 bytes padding (Z_EROFS_FULL_INDEX_START = 16)
-                // Already zero from image init
-
-                // Write lcluster_index entries (8 bytes each)
-                // Cluster 0: HEAD1 with blkaddr pointing to the physical extent
-                // Clusters 1..N: NONHEAD (continuation of the same physical extent)
-                let idx_start = aligned_off + 16;
-
-                for i in 0..ext.num_clusters {
-                    let entry_off = idx_start + i * 8;
-
-                    if i == 0 {
-                        // HEAD1: first cluster, starts the physical extent
-                        let di_advise = if ext.is_compressed {
-                            Z_EROFS_LCLUSTER_TYPE_HEAD1
-                        } else {
-                            Z_EROFS_LCLUSTER_TYPE_PLAIN
-                        };
-                        image[entry_off..entry_off + 2].copy_from_slice(&di_advise.to_le_bytes());
-                        image[entry_off + 2..entry_off + 4].copy_from_slice(&0u16.to_le_bytes()); // clusterofs=0
-                        image[entry_off + 4..entry_off + 8].copy_from_slice(&info.blkaddr.to_le_bytes());
-                    } else {
-                        // NONHEAD: continuation of the same physical extent
-                        let di_advise = Z_EROFS_LCLUSTER_TYPE_NONHEAD;
-                        image[entry_off..entry_off + 2].copy_from_slice(&di_advise.to_le_bytes());
-                        image[entry_off + 2..entry_off + 4].copy_from_slice(&0u16.to_le_bytes());
-
-                        // di_u.delta[0] = distance back to HEAD (i clusters back)
-                        // di_u.delta[1] = distance forward to next HEAD
-                        let delta0 = i as u16;
-                        let delta1 = (ext.num_clusters - i) as u16;
-                        image[entry_off + 4..entry_off + 6].copy_from_slice(&delta0.to_le_bytes());
-                        image[entry_off + 6..entry_off + 8].copy_from_slice(&delta1.to_le_bytes());
-                    }
-                }
+                let hdr = (inode_off + 64 + info.xattr_ibody.len() + 7) & !7;
+                // z_erofs_map_header: fragmentoff(4)=0, advise, algorithmtype=LZ4, clusterbits=0
+                meta[hdr + 4..hdr + 6].copy_from_slice(&Z_EROFS_ADVISE_BIG_PCLUSTER_1.to_le_bytes());
+                meta[hdr + 6] = Z_EROFS_COMPRESSION_LZ4;
+                meta[hdr + 7] = 0;
+                write_full_index(&mut meta[hdr + 16..hdr + info.compress_index_bytes], pcls, info.blkaddr);
             } else {
-                // ── Flat inode (uncompressed) ──
-                let (layout, blkaddr, size) = if data_size == 0 {
-                    (EROFS_INODE_FLAT_PLAIN, 0u32, 0u64)
-                } else if info.use_inline {
-                    (EROFS_INODE_FLAT_INLINE, info.blkaddr, data_size as u64)
+                let data_size = info.size as usize;
+                let layout = if data_size > 0 && info.use_inline {
+                    EROFS_INODE_FLAT_INLINE
                 } else {
-                    (EROFS_INODE_FLAT_PLAIN, info.blkaddr, data_size as u64)
+                    EROFS_INODE_FLAT_PLAIN
                 };
-
+                let blkaddr = if data_size == 0 { 0 } else { info.blkaddr };
                 write_extended_inode(
-                    &mut image,
-                    inode_off,
-                    layout,
-                    &info.mode_file_type,
-                    info.mode,
-                    size,
-                    blkaddr,
-                    info.uid,
-                    info.gid,
-                    self.timestamp,
-                    info.nlink,
+                    &mut meta, inode_off, layout, &info.mode_file_type, info.mode,
+                    data_size as u64, blkaddr, info.uid, info.gid, self.timestamp, info.nlink,
                     &info.xattr_ibody,
                 );
-
-                // Write inline data (tail) right after inode + xattr ibody
-                if info.use_inline && data_size > 0 {
-                    let bs_local = bs;
-                    let bulk_blocks = data_size / bs_local;
-                    let tail_size = data_size % bs_local;
-
-                    let inline_off = inode_off + 64 + info.xattr_ibody.len();
-                    let tail_data = if tail_size > 0 {
-                        &info.file_data[bulk_blocks * bs_local..]
-                    } else {
-                        &[]
-                    };
-
-                    if !tail_data.is_empty() {
-                        let end = inline_off + tail_data.len();
-                        if end <= image.len() {
-                            image[inline_off..end].copy_from_slice(tail_data);
-                        }
-                    }
+                if info.use_inline && data_size % bs > 0 {
+                    let tail = info.tail_bytes(bs);
+                    let at = inode_off + 64 + info.xattr_ibody.len();
+                    meta[at..at + tail.len()].copy_from_slice(tail);
                 }
             }
         }
+        out.write_all(&meta)?;
+        drop(meta);
 
-        // ── Phase 7: write data blocks ────────────────────────────────────────
-        for info in &nodes {
-            if info.use_compressed {
-                if let Some(ref ext) = info.compressed_extent {
-                    let dst_off = info.blkaddr as usize * bs;
-                    let end = dst_off + ext.data.len();
-                    if end <= image.len() {
-                        image[dst_off..end].copy_from_slice(&ext.data);
-                    }
-                }
+        // ── Phase 7: data blocks, in the order they were assigned ────────────
+        let mut pos_block = data_start_block;
+        let zeros = vec![0u8; bs];
+        for info in nodes.iter() {
+            if let Some(pcls) = &info.pcls {
+                debug_assert_eq!(info.blkaddr as usize, pos_block);
+                let blocks: u64 = pcls.iter().map(|p| p.blocks() as u64).sum();
+                copy_spill(spill, info.spill_off, blocks * bs as u64, out)?;
+                pos_block += blocks as usize;
                 continue;
             }
-
-            let data_size = info.file_data.len();
+            let data_size = info.size as usize;
             if data_size == 0 || info.blkaddr == 0 {
                 continue;
             }
-            let dst_off = info.blkaddr as usize * bs;
-            let write_size = if info.use_inline {
-                // Only bulk blocks; tail is inline
-                (data_size / bs) * bs
-            } else {
-                // All data goes into blocks
-                data_size
-            };
-            if write_size == 0 {
+            debug_assert_eq!(info.blkaddr as usize, pos_block);
+            if info.all_in_blocks {
+                let blocks = (data_size + bs - 1) / bs;
+                copy_spill(spill, info.spill_off, (blocks * bs) as u64, out)?;
+                pos_block += blocks;
                 continue;
             }
-            let end = dst_off + write_size;
-            if end <= image.len() {
-                image[dst_off..dst_off + write_size].copy_from_slice(&info.file_data[..write_size]);
+            let bulk = data_size / bs * bs;
+            if bulk > 0 {
+                if info.is_dir {
+                    out.write_all(&info.dir_data[..bulk])?;
+                } else {
+                    copy_spill(spill, info.spill_off, bulk as u64, out)?;
+                }
+                pos_block += bulk / bs;
+            }
+            if !info.use_inline && data_size % bs > 0 {
+                let tail = info.tail_bytes(bs);
+                out.write_all(tail)?;
+                out.write_all(&zeros[..bs - tail.len()])?;
+                pos_block += 1;
             }
         }
+        debug_assert_eq!(pos_block, total_data_blocks);
+        Ok(())
+    }
 
-        Ok(image)
+    /// Pass 1: flatten the tree (root first) and stream file data into the spill file.
+    fn collect_nodes(
+        &self,
+        node: &FileNode,
+        parent_src_id: u64,
+        src: &dyn FileSource,
+        spill: &mut Spill,
+        out: &mut Vec<NodeInfo>,
+    ) -> FsResult<()> {
+        let bs = self.block_size as u64;
+        let ft = node.mode & S_IFMT;
+        let is_dir = ft == S_IFDIR;
+
+        let xattrs = src.xattrs(node.id).unwrap_or_default();
+        let mut info = NodeInfo {
+            nid: 0,
+            src_id: node.id,
+            parent_src_id,
+            parent_nid: 0,
+            name: node.name.clone(),
+            mode: node.mode,
+            mode_file_type: ft,
+            uid: node.uid,
+            gid: node.gid,
+            nlink: match (node.nlink, is_dir) {
+                (0, true) => 2,
+                (0, false) => 1,
+                (n, _) => n as u32,
+            },
+            is_dir,
+            dirent_file_type: mode_to_dirent_ft(ft),
+            xattr_ibody: build_xattr_ibody(&xattrs),
+            size: 0,
+            spill_off: 0,
+            tail: Vec::new(),
+            dir_data: Vec::new(),
+            pcls: None,
+            inline_tail_bytes: 0,
+            blkaddr: 0,
+            use_inline: false,
+            compress_index_bytes: 0,
+            all_in_blocks: false,
+        };
+
+        if ft == S_IFREG {
+            let size = src.size(node.id)?;
+            info.size = size;
+            info.spill_off = spill.pos;
+            if self.compress && size >= bs {
+                let mut enc = PclEncoder::new(spill, self.block_size as usize);
+                let n = src.read_to(node.id, &mut enc)?;
+                let pcls = enc.finish()?;
+                check_len(&node.name, n, size)?;
+                if pcls.iter().any(|p| matches!(p, Pcl::Compressed { .. })) {
+                    info.pcls = Some(pcls);
+                } else {
+                    // Nothing compressed: the spilled blocks are the plain file data.
+                    info.spill_off_all_blocks();
+                }
+            } else {
+                let mut sink = FlatSink { spill, bulk_left: size / bs * bs, tail: Vec::new() };
+                let n = src.read_to(node.id, &mut sink)?;
+                check_len(&node.name, n, size)?;
+                info.tail = sink.tail;
+                info.inline_tail_bytes = (size % bs) as usize;
+            }
+        } else if ft == S_IFLNK {
+            let mut data = Vec::new();
+            let _ = src.read_to(node.id, &mut data);
+            let data = if data.is_empty() {
+                node.symlink_target.as_deref().unwrap_or("").as_bytes().to_vec()
+            } else {
+                let len = data.iter().rposition(|&b| b != 0).map(|i| i + 1).unwrap_or(data.len());
+                data[..len].to_vec()
+            };
+            info.size = data.len() as u64;
+            info.spill_off = spill.pos;
+            let mut sink = FlatSink { spill, bulk_left: info.size / bs * bs, tail: Vec::new() };
+            sink.write_all(&data)?;
+            info.tail = sink.tail;
+            info.inline_tail_bytes = (info.size % bs) as usize;
+        }
+
+        out.push(info);
+        for child in &node.children {
+            self.collect_nodes(child, node.id, src, spill, out)?;
+        }
+        Ok(())
+    }
+}
+
+/// Lclusters per pcluster (64 KiB of input with 4 KiB blocks).
+const PCLUSTER_LCLUSTERS: usize = 16;
+
+fn check_len(name: &str, got: u64, want: u64) -> FsResult<()> {
+    if got != want {
+        return Err(FsError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("{name}: source gave {got} bytes, expected {want}"),
+        )));
+    }
+    Ok(())
+}
+
+/// Copies `len` bytes at `off` of the spill file to `out`.
+fn copy_spill(spill: &mut std::fs::File, off: u64, len: u64, out: &mut dyn Write) -> FsResult<()> {
+    spill.seek(SeekFrom::Start(off))?;
+    let n = std::io::copy(&mut (&mut *spill).take(len), out)?;
+    if n != len {
+        return Err(FsError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "spill file shorter than recorded",
+        )));
+    }
+    Ok(())
+}
+
+/// Writes the lcluster index of a compressed inode (full layout, 8 bytes per lcluster).
+fn write_full_index(idx: &mut [u8], pcls: &[Pcl], first_blk: u32) {
+    let mut lcn = 0usize;
+    let mut blk = first_blk;
+    let mut put = |lcn: usize, advise: u16, a: u16, b: u16, blkaddr: Option<u32>| {
+        let e = &mut idx[lcn * 8..lcn * 8 + 8];
+        e[0..2].copy_from_slice(&advise.to_le_bytes());
+        e[2..4].copy_from_slice(&0u16.to_le_bytes()); // clusterofs: pclusters start on lclusters
+        match blkaddr {
+            Some(addr) => e[4..8].copy_from_slice(&addr.to_le_bytes()),
+            None => {
+                e[4..6].copy_from_slice(&a.to_le_bytes());
+                e[6..8].copy_from_slice(&b.to_le_bytes());
+            }
+        }
+    };
+    for p in pcls {
+        match *p {
+            Pcl::Compressed { lclusters, blocks } => {
+                put(lcn, Z_EROFS_LCLUSTER_TYPE_HEAD1, 0, 0, Some(blk));
+                for j in 1..lclusters as usize {
+                    // delta[0]: distance back to the head; the first NONHEAD carries the
+                    // pcluster's block count instead (big pcluster). delta[1]: to next head.
+                    let d0 = if j == 1 { Z_EROFS_LI_D0_CBLKCNT | blocks as u16 } else { j as u16 };
+                    put(lcn + j, Z_EROFS_LCLUSTER_TYPE_NONHEAD, d0, (lclusters as usize - j) as u16, None);
+                }
+                lcn += lclusters as usize;
+                blk += blocks;
+            }
+            Pcl::Plain { lclusters } => {
+                // An uncompressed pcluster is one lcluster: one PLAIN head per block.
+                for j in 0..lclusters as usize {
+                    put(lcn + j, Z_EROFS_LCLUSTER_TYPE_PLAIN, 0, 0, Some(blk + j as u32));
+                }
+                lcn += lclusters as usize;
+                blk += lclusters;
+            }
+        }
     }
 }
 
@@ -490,27 +527,139 @@ impl ErofsBuilder {
 // Internal structures
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Compression result for an entire file.
-struct CompressedExtent {
-    /// Compressed data for the whole file (or uncompressed if compression not beneficial)
-    data: Vec<u8>,
-    /// Number of logical clusters this extent covers
-    num_clusters: usize,
-    /// Number of physical blocks needed
-    physical_blocks: u32,
-    /// True if the data is LZ4 compressed
-    is_compressed: bool,
+/// One physical cluster of a compressed file.
+#[derive(Clone, Copy)]
+enum Pcl {
+    /// LZ4 data right-aligned in `blocks` blocks, decoding to `lclusters` lclusters.
+    Compressed { lclusters: u32, blocks: u32 },
+    /// `lclusters` blocks stored as-is.
+    Plain { lclusters: u32 },
+}
+
+impl Pcl {
+    fn lclusters(&self) -> u32 {
+        match *self {
+            Pcl::Compressed { lclusters, .. } | Pcl::Plain { lclusters } => lclusters,
+        }
+    }
+    fn blocks(&self) -> u32 {
+        match *self {
+            Pcl::Compressed { blocks, .. } => blocks,
+            Pcl::Plain { lclusters } => lclusters,
+        }
+    }
+}
+
+struct Spill {
+    w: BufWriter<std::fs::File>,
+    pos: u64,
+}
+
+impl Spill {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<()> {
+        self.w.write_all(b)?;
+        self.pos += b.len() as u64;
+        Ok(())
+    }
+}
+
+/// Writer for flat files: the whole blocks go to the spill file, the tail is kept.
+struct FlatSink<'a> {
+    spill: &'a mut Spill,
+    bulk_left: u64,
+    tail: Vec<u8>,
+}
+
+impl Write for FlatSink<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.bulk_left > 0 {
+            let n = (buf.len() as u64).min(self.bulk_left) as usize;
+            self.spill.write(&buf[..n])?;
+            self.bulk_left -= n as u64;
+            return Ok(n);
+        }
+        self.tail.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writer that cuts the input into 64 KiB pclusters, compresses each with LZ4 and spills
+/// either the right-aligned compressed blocks or the plain blocks.
+struct PclEncoder<'a> {
+    spill: &'a mut Spill,
+    bs: usize,
+    buf: Vec<u8>,
+    pcls: Vec<Pcl>,
+}
+
+impl<'a> PclEncoder<'a> {
+    fn new(spill: &'a mut Spill, bs: usize) -> Self {
+        Self { spill, bs, buf: Vec::with_capacity(PCLUSTER_LCLUSTERS * bs), pcls: Vec::new() }
+    }
+
+    fn emit(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let bs = self.bs;
+        let lclusters = (self.buf.len() + bs - 1) / bs;
+        if lclusters >= 2 {
+            let c = lz4_flex::block::compress(&self.buf);
+            let blocks = (c.len() + bs - 1) / bs;
+            if blocks < lclusters {
+                // Right-aligned: leading zeros (EROFS ZERO_PADDING), stream ends at block end.
+                self.spill.write(&vec![0u8; blocks * bs - c.len()])?;
+                self.spill.write(&c)?;
+                self.pcls.push(Pcl::Compressed { lclusters: lclusters as u32, blocks: blocks as u32 });
+                self.buf.clear();
+                return Ok(());
+            }
+        }
+        let pad = lclusters * bs - self.buf.len();
+        self.spill.write(&self.buf)?;
+        self.spill.write(&vec![0u8; pad])?;
+        // Merge with a preceding plain run (each lcluster is its own head anyway).
+        match self.pcls.last_mut() {
+            Some(Pcl::Plain { lclusters: l }) => *l += lclusters as u32,
+            _ => self.pcls.push(Pcl::Plain { lclusters: lclusters as u32 }),
+        }
+        self.buf.clear();
+        Ok(())
+    }
+
+    fn finish(mut self) -> FsResult<Vec<Pcl>> {
+        self.emit()?;
+        Ok(self.pcls)
+    }
+}
+
+impl Write for PclEncoder<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let cap = PCLUSTER_LCLUSTERS * self.bs;
+        let n = buf.len().min(cap - self.buf.len());
+        self.buf.extend_from_slice(&buf[..n]);
+        if self.buf.len() == cap {
+            self.emit()?;
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Per-node information gathered during tree traversal.
 struct NodeInfo {
-    /// Assigned EROFS NID (filled in phase 2)
+    /// Assigned EROFS NID (phase 2)
     nid: u64,
     /// Source tree identifier (FileNode.id)
     src_id: u64,
     /// Parent's src_id (u64::MAX for root)
     parent_src_id: u64,
-    /// Parent's NID (filled after phase 2)
+    /// Parent's NID (after phase 2)
     parent_nid: u64,
     name: String,
     mode: u16,
@@ -523,119 +672,45 @@ struct NodeInfo {
     dirent_file_type: u8,
     /// Serialized xattr ibody (may be empty)
     xattr_ibody: Vec<u8>,
-    xattr_ibody_bytes: usize,
-    /// File data (filled from read_file callback for regular files; dir data set later)
-    file_data: Vec<u8>,
-    /// Directory dirent data (built in phase 3)
+    /// Data size: file/symlink content, or directory data (phase 3)
+    size: u64,
+    /// Offset in the spill file of this node's whole blocks (flat) or pclusters (compressed)
+    spill_off: u64,
+    /// Flat files/symlinks: the bytes after the last whole block
+    tail: Vec<u8>,
+    /// Directory dirent data (phase 3)
     dir_data: Vec<u8>,
-    /// Number of tail-inline bytes = file_data.len() % block_size (computed in phase 4)
+    /// Compressed layout: the pclusters, in order
+    pcls: Option<Vec<Pcl>>,
+    /// Bytes that may go inline after the inode (0 = none)
     inline_tail_bytes: usize,
-    /// Assigned data block address (i_u)
+    /// First data block (i_u)
     blkaddr: u32,
     /// Whether to use FLAT_INLINE
     use_inline: bool,
-    /// Whether this node uses compressed layout
-    use_compressed: bool,
-    /// Compressed extent for the whole file
-    compressed_extent: Option<CompressedExtent>,
-    /// Total bytes of the compression index metadata (z_erofs_map_header + padding + lcluster_indexes)
+    /// Bytes of z_erofs_map_header + padding + lcluster indexes
     compress_index_bytes: usize,
+    /// Flat file whose spilled blocks hold all of it, tail included (zero-padded)
+    all_in_blocks: bool,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tree traversal
-// ─────────────────────────────────────────────────────────────────────────────
-
-fn collect_nodes(
-    node: &FileNode,
-    parent_src_id: u64,
-    read_file: &impl Fn(u64) -> FsResult<Vec<u8>>,
-    read_xattrs: &impl Fn(u64) -> FsResult<HashMap<String, Vec<u8>>>,
-    out: &mut Vec<NodeInfo>,
-) -> FsResult<()> {
-    let ft = node.mode & S_IFMT;
-    let is_dir = ft == S_IFDIR;
-    let is_reg = ft == S_IFREG;
-    let is_lnk = ft == S_IFLNK;
-
-    let dirent_ft = mode_to_dirent_ft(ft);
-
-    // Read xattrs
-    let xattrs = read_xattrs(node.id).unwrap_or_default();
-    let xattr_ibody = build_xattr_ibody(&xattrs);
-    let xattr_ibody_bytes = xattr_ibody.len();
-
-    // Read file data (regular files and symlinks)
-    let file_data = if is_reg || is_lnk {
-        let data = read_file(node.id).unwrap_or_default();
-        // For symlinks, prefer the FileNode field if populated
-        if is_lnk && data.is_empty() {
-            if let Some(ref target) = node.symlink_target {
-                target.as_bytes().to_vec()
-            } else {
-                Vec::new()
-            }
-        } else if is_lnk {
-            // Strip trailing NUL if any
-            let len = data.iter().rposition(|&b| b != 0).map(|i| i + 1).unwrap_or(data.len());
-            data[..len].to_vec()
+impl NodeInfo {
+    /// The bytes after the last whole block.
+    fn tail_bytes(&self, bs: usize) -> &[u8] {
+        if self.is_dir {
+            &self.dir_data[self.dir_data.len() / bs * bs..]
         } else {
-            data
+            &self.tail
         }
-    } else {
-        Vec::new()
-    };
-
-    let data_size = file_data.len();
-    let inline_tail_bytes = if data_size == 0 { 0 } else { data_size % 4096 };
-
-    let mut info = NodeInfo {
-        nid: 0,
-        src_id: node.id,
-        parent_src_id,
-        parent_nid: 0,
-        name: node.name.clone(),
-        mode: node.mode,
-        mode_file_type: ft,
-        uid: node.uid,
-        gid: node.gid,
-        nlink: node.nlink as u32,
-        is_dir,
-        dirent_file_type: dirent_ft,
-        xattr_ibody,
-        xattr_ibody_bytes,
-        file_data,
-        dir_data: Vec::new(),
-        inline_tail_bytes,
-        blkaddr: 0,
-        use_inline: false,
-        use_compressed: false,
-        compressed_extent: None,
-        compress_index_bytes: 0,
-    };
-
-    // Correct nlink for directories if not set properly
-    if is_dir && info.nlink == 0 {
-        info.nlink = 2;
-    } else if !is_dir && info.nlink == 0 {
-        info.nlink = 1;
     }
 
-    // Push self before children so index 0 is always root
-    out.push(info);
-    let self_idx = out.len() - 1;
-    let self_src_id = node.id;
-
-    for child in &node.children {
-        collect_nodes(child, self_src_id, read_file, read_xattrs, out)?;
+    /// A file whose pclusters all stayed plain: its spilled blocks hold the whole file,
+    /// so it is stored FLAT_PLAIN from those blocks (no inline tail).
+    fn spill_off_all_blocks(&mut self) {
+        self.pcls = None;
+        self.inline_tail_bytes = 0;
+        self.all_in_blocks = true;
     }
-
-    // Fix inline_tail_bytes for directories — we don't know dir_data size yet,
-    // so we'll recalculate after phase 3. For now, leave zero.
-    // (Directories get their inline_tail_bytes recomputed in build_image after dir_data is set.)
-    let _ = self_idx; // suppress unused warning
-
-    Ok(())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -895,8 +970,9 @@ fn write_superblock(
     // volume_name[64..80] stays zero
 
     if has_compression {
-        // Set EROFS_FEATURE_INCOMPAT_ZERO_PADDING
-        let feature_incompat = EROFS_FEATURE_INCOMPAT_ZERO_PADDING;
+        // ZERO_PADDING (right-aligned LZ4) + COMPR_CFGS/BIG_PCLUSTER (the LZ4 config record
+        // after the superblock; pclusters longer than one block).
+        let feature_incompat = EROFS_FEATURE_INCOMPAT_ZERO_PADDING | EROFS_FEATURE_INCOMPAT_COMPR_CFGS;
         sb[80..84].copy_from_slice(&feature_incompat.to_le_bytes());
         // available_compr_algs at offset 84 (u16): bit 0 = LZ4
         sb[84..86].copy_from_slice(&1u16.to_le_bytes());

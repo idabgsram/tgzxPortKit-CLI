@@ -37,3 +37,38 @@ pub struct FileNode {
     pub children: Vec<FileNode>,
     pub depth: u32,
 }
+
+/// Source of file contents for image builders: lets them stream each file instead of
+/// holding it in memory.
+pub trait FileSource {
+    /// Size in bytes of file `id`.
+    fn size(&self, id: u64) -> FsResult<u64>;
+    /// Writes the content of file `id` to `out`; returns bytes written.
+    fn read_to(&self, id: u64, out: &mut dyn std::io::Write) -> FsResult<u64>;
+    /// Extended attributes of `id` (name -> value).
+    fn xattrs(&self, id: u64) -> FsResult<std::collections::HashMap<String, Vec<u8>>>;
+}
+
+impl FileSource for ext4::Ext4Image {
+    fn size(&self, id: u64) -> FsResult<u64> {
+        self.file_size(id as u32)
+    }
+    fn read_to(&self, id: u64, out: &mut dyn std::io::Write) -> FsResult<u64> {
+        self.read_file_to(id as u32, out)
+    }
+    fn xattrs(&self, id: u64) -> FsResult<std::collections::HashMap<String, Vec<u8>>> {
+        self.read_xattrs(id as u32)
+    }
+}
+
+impl FileSource for erofs::ErofsImage {
+    fn size(&self, id: u64) -> FsResult<u64> {
+        self.file_size(id)
+    }
+    fn read_to(&self, id: u64, out: &mut dyn std::io::Write) -> FsResult<u64> {
+        self.read_file_to(id, out)
+    }
+    fn xattrs(&self, id: u64) -> FsResult<std::collections::HashMap<String, Vec<u8>>> {
+        self.read_xattrs(id)
+    }
+}

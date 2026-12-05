@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tempfile = "3"
 tgzx-sign = { path = "../tgzx-sign" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -23,5 +24,4 @@ time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
 prost-build = "0.13"
 
 [dev-dependencies]
-tempfile = "3"
 flate2 = "1"
