@@ -818,8 +818,25 @@ impl Ext4Creator {
         mtime: u32,
         selinux: Option<&str>,
     ) -> FsResult<u32> {
+        self.add_symlink_with_mode(parent_ino, name, target, 0o777, uid, gid, mtime, selinux)
+    }
+
+    /// Like `add_symlink`, with explicit permission bits (kept when copying images:
+    /// Android trees carry symlinks with modes other than 0777).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_symlink_with_mode(
+        &mut self,
+        parent_ino: u32,
+        name: &str,
+        target: &str,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        mtime: u32,
+        selinux: Option<&str>,
+    ) -> FsResult<u32> {
         let ino = self.allocate_inode()?;
-        let sym_mode = S_IFLNK | 0o777;
+        let sym_mode = S_IFLNK | (mode & 0o7777);
         let target_bytes = target.as_bytes();
         let size = target_bytes.len() as u64;
 
@@ -1232,10 +1249,11 @@ impl Ext4Creator {
                         .symlink_target
                         .as_deref()
                         .unwrap_or("");
-                    self.add_symlink(
+                    self.add_symlink_with_mode(
                         parent_ino,
                         &child.name,
                         target,
+                        perm,
                         child.uid,
                         child.gid,
                         child.mtime,

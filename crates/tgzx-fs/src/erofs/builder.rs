@@ -150,16 +150,13 @@ impl ErofsBuilder {
             }
             for info in nodes.iter_mut() {
                 if info.is_dir {
-                    let mut dummy: Vec<(u64, String, u8)> = vec![
-                        (0, ".".to_string(), EROFS_FT_DIR),
-                        (0, "..".to_string(), EROFS_FT_DIR),
-                    ];
-                    if let Some(children) = dir_child_names.get(&info.src_id) {
-                        for (name, ft) in children {
-                            dummy.push((0, name.clone(), *ft));
-                        }
-                    }
-                    let dir_size = build_dir_block(&dummy, bs).len();
+                    let children: Vec<(u64, String, u8)> = dir_child_names
+                        .get(&info.src_id)
+                        .map(|c| c.iter().map(|(n, ft)| (0, n.clone(), *ft)).collect())
+                        .unwrap_or_default();
+                    // Same entry order as phase 3, so the block split (and the tail size)
+                    // computed here matches the directory data written later.
+                    let dir_size = build_dir_block(&dir_entries(0, 0, children), bs).len();
                     info.inline_tail_bytes = if dir_size < bs { dir_size } else { dir_size % bs };
                 }
             }
@@ -211,18 +208,10 @@ impl ErofsBuilder {
                     .push((info.nid, info.name.clone(), info.dirent_file_type));
             }
         }
-        for entries in dir_children.values_mut() {
-            entries.sort_by(|a, b| a.1.cmp(&b.1));
-        }
         for info in nodes.iter_mut() {
             if info.is_dir {
-                let mut entries = vec![
-                    (info.nid, ".".to_string(), EROFS_FT_DIR),
-                    (info.parent_nid, "..".to_string(), EROFS_FT_DIR),
-                ];
-                if let Some(ch) = dir_children.get(&info.nid) {
-                    entries.extend(ch.iter().cloned());
-                }
+                let children = dir_children.remove(&info.nid).unwrap_or_default();
+                let entries = dir_entries(info.nid, info.parent_nid, children);
                 info.dir_data = build_dir_block(&entries, bs);
                 info.size = info.dir_data.len() as u64;
             }
@@ -884,6 +873,15 @@ fn xattr_icount(ibody_bytes: usize) -> u16 {
 // ─────────────────────────────────────────────────────────────────────────────
 // Directory data building
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// All entries of one directory, "." and ".." included, in the byte order of their
+/// names: EROFS readers (kernel, erofs-utils) binary-search names across blocks.
+fn dir_entries(nid: u64, parent_nid: u64, children: Vec<(u64, String, u8)>) -> Vec<(u64, String, u8)> {
+    let mut v = vec![(nid, ".".to_string(), EROFS_FT_DIR), (parent_nid, "..".to_string(), EROFS_FT_DIR)];
+    v.extend(children);
+    v.sort_by(|a, b| a.1.as_bytes().cmp(b.1.as_bytes()));
+    v
+}
 
 /// Build raw directory dirent data for a single directory.
 ///
