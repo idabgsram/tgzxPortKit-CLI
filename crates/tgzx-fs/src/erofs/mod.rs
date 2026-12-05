@@ -730,6 +730,17 @@ fn decode_extents(
     // The tail extent is the one holding the file's last byte (a zero-length head at EOF
     // may follow it).
     let tail_idx = extents.iter().rposition(|e| e.logical_start < size);
+
+    // 1. Validate every extent and turn it into a job (sequential, cheap).
+    struct Job {
+        off: usize,
+        span: usize,
+        len: usize,
+        compressed: bool,
+        shift: usize,
+        pblk: u32,
+    }
+    let mut jobs = Vec::with_capacity(extents.len());
     let mut written = 0usize;
     for (i, ext) in extents.iter().enumerate() {
         if ext.logical_start > written {
@@ -750,21 +761,9 @@ fn decode_extents(
         if phys_offset >= data.len() {
             return Err(FsError::OutOfBounds { offset: phys_offset as u64, size: data.len() as u64 });
         }
-
-        if ext.is_compressed {
-            let src_end = (phys_offset + phys_size).min(data.len());
-            let src = &data[phys_offset..src_end];
-            let decompressed = erofs_lz4_decompress(src, ext_len, sb.has_lz4_0padding())
-                .map_err(|e| FsError::UnsupportedFeature(
-                    format!("LZ4 decompression failed at pblk {}: {e}", ext.pblk)
-                ))?;
-            if decompressed.len() != ext_len {
-                return Err(FsError::InvalidFormat(format!(
-                    "EROFS pcluster at pblk {} decoded to {} of {ext_len} bytes",
-                    ext.pblk, decompressed.len()
-                )));
-            }
-            out.write_all(&decompressed)?;
+        let job = if ext.is_compressed {
+            let span = (phys_offset + phys_size).min(data.len()) - phys_offset;
+            Job { off: phys_offset, span, len: ext_len, compressed: true, shift: 0, pblk: ext.pblk }
         } else {
             // Plain pcluster. Interlaced: the block is rotated so that file offset `la`
             // sits at in-block offset `la % block_size`.
@@ -775,20 +774,64 @@ fn decode_extents(
                     size: data.len() as u64,
                 });
             }
-            let blk = &data[phys_offset..phys_offset + span];
             let shift = if h.interlaced && !is_tail { ext.logical_start % block_size } else { 0 };
-            if shift == 0 {
-                out.write_all(&blk[..ext_len])?;
-            } else {
-                let first = (block_size - shift).min(ext_len);
-                out.write_all(&blk[shift..shift + first])?;
-                out.write_all(&blk[..ext_len - first])?;
-            }
-        }
+            Job { off: phys_offset, span, len: ext_len, compressed: false, shift, pblk: ext.pblk }
+        };
+        jobs.push(job);
         written = ext_end;
     }
     if written != size {
         return Err(FsError::InvalidFormat(format!("EROFS extents cover {written} of {size} bytes")));
+    }
+
+    // 2. Decode in windows: compressed pclusters of a window are decompressed in
+    //    parallel, then everything is written in order. A window holds at most
+    //    4 jobs per thread and 32 MiB of output.
+    let lz4_0padding = sb.has_lz4_0padding();
+    let decode = |j: &Job| -> FsResult<Vec<u8>> {
+        let d = erofs_lz4_decompress(&data[j.off..j.off + j.span], j.len, lz4_0padding)
+            .map_err(|e| FsError::UnsupportedFeature(format!("LZ4 decompression failed at pblk {}: {e}", j.pblk)))?;
+        if d.len() != j.len {
+            return Err(FsError::InvalidFormat(format!(
+                "EROFS pcluster at pblk {} decoded to {} of {} bytes",
+                j.pblk, d.len(), j.len
+            )));
+        }
+        Ok(d)
+    };
+    let max_jobs = rayon::current_num_threads() * 4;
+    let mut start = 0;
+    while start < jobs.len() {
+        let mut end = start;
+        let mut bytes = 0;
+        while end < jobs.len() && end - start < max_jobs && bytes < (32 << 20) {
+            bytes += jobs[end].len;
+            end += 1;
+        }
+        let window = &jobs[start..end];
+        let compressed = window.iter().filter(|j| j.compressed).count();
+        let decoded: Vec<Option<FsResult<Vec<u8>>>> = if compressed > 1 {
+            use rayon::prelude::*;
+            window.par_iter().map(|j| j.compressed.then(|| decode(j))).collect()
+        } else {
+            window.iter().map(|j| j.compressed.then(|| decode(j))).collect()
+        };
+        for (j, d) in window.iter().zip(decoded) {
+            match d {
+                Some(r) => out.write_all(&r?)?,
+                None => {
+                    let blk = &data[j.off..j.off + j.span];
+                    if j.shift == 0 {
+                        out.write_all(&blk[..j.len])?;
+                    } else {
+                        let first = (block_size - j.shift).min(j.len);
+                        out.write_all(&blk[j.shift..j.shift + first])?;
+                        out.write_all(&blk[..j.len - first])?;
+                    }
+                }
+            }
+        }
+        start = end;
     }
     Ok(size as u64)
 }

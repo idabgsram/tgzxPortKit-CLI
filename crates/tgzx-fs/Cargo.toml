@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rayon = "1"
 tempfile = "3"
 tgzx-sign = { path = "../tgzx-sign" }
 serde = { version = "1", features = ["derive"] }

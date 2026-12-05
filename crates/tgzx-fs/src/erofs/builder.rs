@@ -109,7 +109,10 @@ impl ErofsBuilder {
 
         // ── Pass 1: collect nodes, stream file data into the spill file ──────
         let mut nodes: Vec<NodeInfo> = Vec::new();
-        self.collect_nodes(root, u64::MAX, src, &mut spill, &mut nodes)?;
+        let mut enc = BatchEncoder::new(self.block_size as usize);
+        self.collect_nodes(root, u64::MAX, src, &mut spill, &mut enc, &mut nodes)?;
+        enc.flush(&mut spill)?;
+        enc.apply(&mut nodes);
         let mut spill_file = spill.w.into_inner().map_err(|e| FsError::Io(e.into_error()))?;
 
         // ── Pass 2: layout, then write ───────────────────────────────────────
@@ -372,6 +375,7 @@ impl ErofsBuilder {
         parent_src_id: u64,
         src: &dyn FileSource,
         spill: &mut Spill,
+        enc: &mut BatchEncoder,
         out: &mut Vec<NodeInfo>,
     ) -> FsResult<()> {
         let bs = self.block_size as u64;
@@ -414,17 +418,17 @@ impl ErofsBuilder {
             info.size = size;
             info.spill_off = spill.pos;
             if self.compress && size >= bs {
-                let mut enc = PclEncoder::new(spill, self.block_size as usize);
-                let n = src.read_to(node.id, &mut enc)?;
-                let pcls = enc.finish()?;
+                // Pclusters go into the shared batch encoder; their spill offsets and the
+                // pcluster list are filled in by BatchEncoder::apply after pass 1.
+                enc.begin(out.len());
+                let n = src.read_to(node.id, &mut EncWriter { enc: &mut *enc, spill: &mut *spill })?;
+                enc.end_file(spill)?;
                 check_len(&node.name, n, size)?;
-                if pcls.iter().any(|p| matches!(p, Pcl::Compressed { .. })) {
-                    info.pcls = Some(pcls);
-                } else {
-                    // Nothing compressed: the spilled blocks are the plain file data.
-                    info.spill_off_all_blocks();
-                }
             } else {
+                if size >= bs {
+                    enc.flush(spill)?; // keep spill order: pending pclusters first
+                }
+                info.spill_off = spill.pos;
                 let mut sink = FlatSink { spill, bulk_left: size / bs * bs, tail: Vec::new() };
                 let n = src.read_to(node.id, &mut sink)?;
                 check_len(&node.name, n, size)?;
@@ -441,6 +445,9 @@ impl ErofsBuilder {
                 data[..len].to_vec()
             };
             info.size = data.len() as u64;
+            if info.size >= bs {
+                enc.flush(spill)?;
+            }
             info.spill_off = spill.pos;
             let mut sink = FlatSink { spill, bulk_left: info.size / bs * bs, tail: Vec::new() };
             sink.write_all(&data)?;
@@ -450,7 +457,7 @@ impl ErofsBuilder {
 
         out.push(info);
         for child in &node.children {
-            self.collect_nodes(child, node.id, src, spill, out)?;
+            self.collect_nodes(child, node.id, src, spill, enc, out)?;
         }
         Ok(())
     }
@@ -586,63 +593,131 @@ impl Write for FlatSink<'_> {
     }
 }
 
-/// Writer that cuts the input into 64 KiB pclusters, compresses each with LZ4 and spills
-/// either the right-aligned compressed blocks or the plain blocks.
-struct PclEncoder<'a> {
-    spill: &'a mut Spill,
+/// Cuts file contents into 64 KiB pclusters and compresses them in parallel batches
+/// (several files may share a batch); results are spilled in input order, so the output
+/// is identical to a sequential run.
+struct BatchEncoder {
     bs: usize,
-    buf: Vec<u8>,
-    pcls: Vec<Pcl>,
+    max_batch: usize,
+    node: usize,
+    cur: Vec<u8>,
+    batch: Vec<(usize, Vec<u8>)>,
+    /// (node index, spill offset, pcluster), in spill order
+    done: Vec<(usize, u64, Pcl)>,
 }
 
-impl<'a> PclEncoder<'a> {
-    fn new(spill: &'a mut Spill, bs: usize) -> Self {
-        Self { spill, bs, buf: Vec::with_capacity(PCLUSTER_LCLUSTERS * bs), pcls: Vec::new() }
+impl BatchEncoder {
+    fn new(bs: usize) -> Self {
+        Self {
+            bs,
+            max_batch: rayon::current_num_threads() * 8,
+            node: 0,
+            cur: Vec::with_capacity(PCLUSTER_LCLUSTERS * bs),
+            batch: Vec::new(),
+            done: Vec::new(),
+        }
     }
 
-    fn emit(&mut self) -> std::io::Result<()> {
-        if self.buf.is_empty() {
+    fn begin(&mut self, node: usize) {
+        self.node = node;
+    }
+
+    fn seal(&mut self, spill: &mut Spill) -> std::io::Result<()> {
+        if self.cur.is_empty() {
             return Ok(());
         }
-        let bs = self.bs;
-        let lclusters = (self.buf.len() + bs - 1) / bs;
-        if lclusters >= 2 {
-            let c = lz4_flex::block::compress(&self.buf);
-            let blocks = (c.len() + bs - 1) / bs;
-            if blocks < lclusters {
-                // Right-aligned: leading zeros (EROFS ZERO_PADDING), stream ends at block end.
-                self.spill.write(&vec![0u8; blocks * bs - c.len()])?;
-                self.spill.write(&c)?;
-                self.pcls.push(Pcl::Compressed { lclusters: lclusters as u32, blocks: blocks as u32 });
-                self.buf.clear();
-                return Ok(());
-            }
+        let data = std::mem::replace(&mut self.cur, Vec::with_capacity(PCLUSTER_LCLUSTERS * self.bs));
+        self.batch.push((self.node, data));
+        if self.batch.len() >= self.max_batch {
+            self.flush(spill)?;
         }
-        let pad = lclusters * bs - self.buf.len();
-        self.spill.write(&self.buf)?;
-        self.spill.write(&vec![0u8; pad])?;
-        // Merge with a preceding plain run (each lcluster is its own head anyway).
-        match self.pcls.last_mut() {
-            Some(Pcl::Plain { lclusters: l }) => *l += lclusters as u32,
-            _ => self.pcls.push(Pcl::Plain { lclusters: lclusters as u32 }),
-        }
-        self.buf.clear();
         Ok(())
     }
 
-    fn finish(mut self) -> FsResult<Vec<Pcl>> {
-        self.emit()?;
-        Ok(self.pcls)
+    fn end_file(&mut self, spill: &mut Spill) -> std::io::Result<()> {
+        self.seal(spill)
+    }
+
+    /// Compresses the pending batch in parallel and spills it in order.
+    fn flush(&mut self, spill: &mut Spill) -> std::io::Result<()> {
+        use rayon::prelude::*;
+        let bs = self.bs;
+        let encoded: Vec<Option<Vec<u8>>> = self.batch.par_iter().map(|(_, d)| encode_pcluster(d, bs)).collect();
+        for ((node, data), enc) in self.batch.drain(..).zip(encoded) {
+            let off = spill.pos;
+            let lclusters = data.len().div_ceil(bs);
+            match enc {
+                Some(c) => {
+                    spill.write(&c)?;
+                    self.done.push((node, off, Pcl::Compressed {
+                        lclusters: lclusters as u32,
+                        blocks: (c.len() / bs) as u32,
+                    }));
+                }
+                None => {
+                    spill.write(&data)?;
+                    spill.write(&vec![0u8; lclusters * bs - data.len()])?;
+                    self.done.push((node, off, Pcl::Plain { lclusters: lclusters as u32 }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Attaches the spilled pclusters to their nodes. Nodes whose pclusters all stayed
+    /// plain become FLAT_PLAIN files over the same blocks.
+    fn apply(self, nodes: &mut [NodeInfo]) {
+        for (node, off, pcl) in self.done {
+            let n = &mut nodes[node];
+            let list = n.pcls.get_or_insert_with(|| {
+                n.spill_off = off;
+                Vec::new()
+            });
+            match (list.last_mut(), pcl) {
+                (Some(Pcl::Plain { lclusters: l }), Pcl::Plain { lclusters }) => *l += lclusters,
+                _ => list.push(pcl),
+            }
+        }
+        for n in nodes.iter_mut() {
+            if let Some(p) = &n.pcls {
+                if p.iter().all(|p| matches!(p, Pcl::Plain { .. })) {
+                    n.spill_off_all_blocks();
+                }
+            }
+        }
     }
 }
 
-impl Write for PclEncoder<'_> {
+/// LZ4-compresses one pcluster; returns its right-aligned, block-padded bytes
+/// (EROFS ZERO_PADDING), or None if it does not save a block.
+fn encode_pcluster(data: &[u8], bs: usize) -> Option<Vec<u8>> {
+    let lclusters = data.len().div_ceil(bs);
+    if lclusters < 2 {
+        return None;
+    }
+    let c = lz4_flex::block::compress(data);
+    let blocks = c.len().div_ceil(bs);
+    if blocks >= lclusters {
+        return None;
+    }
+    let mut v = vec![0u8; blocks * bs - c.len()];
+    v.extend_from_slice(&c);
+    Some(v)
+}
+
+/// Write adapter feeding one file into the batch encoder.
+struct EncWriter<'a> {
+    enc: &'a mut BatchEncoder,
+    spill: &'a mut Spill,
+}
+
+impl Write for EncWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let cap = PCLUSTER_LCLUSTERS * self.bs;
-        let n = buf.len().min(cap - self.buf.len());
-        self.buf.extend_from_slice(&buf[..n]);
-        if self.buf.len() == cap {
-            self.emit()?;
+        let cap = PCLUSTER_LCLUSTERS * self.enc.bs;
+        let n = buf.len().min(cap - self.enc.cur.len());
+        self.enc.cur.extend_from_slice(&buf[..n]);
+        if self.enc.cur.len() == cap {
+            self.enc.seal(self.spill)?;
         }
         Ok(n)
     }
