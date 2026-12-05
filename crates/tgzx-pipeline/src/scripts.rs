@@ -55,6 +55,9 @@ impl Runner {
         if let Some(d) = rep.error {
             return Err(PError::Script { script, message: d.to_string() });
         }
+        if rep.exit_code != 0 {
+            return Err(PError::Script { script, message: format!("exited with status {}", rep.exit_code) });
+        }
         self.runs.push(ScriptRun { script, warnings: rep.warnings.iter().map(|w| w.to_string()).collect() });
         Ok(true)
     }

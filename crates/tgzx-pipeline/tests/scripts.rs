@@ -83,3 +83,18 @@ fn scripts_reach_sibling_partitions_through_dotdot() {
     assert!(got.contains("ro.build.version.sdk=36"), "{got}");
     assert_eq!(std::fs::read_to_string(work.join("vendor_build/apktool/f")).unwrap(), "x\n");
 }
+
+#[test]
+fn non_zero_exit_stops_make() {
+    // The old engine aborted on a script's non-zero exit status, not only on errors.
+    let (_t, work, out) = setup(&[("sources/rom/system.sh", &format!("{LOG}[ -f \"$2/missing\" ] || exit 3\n"))]);
+    match out {
+        Err(PError::Script { script, message }) => {
+            assert!(script.ends_with("sources/rom/system.sh"), "{}", script.display());
+            assert!(message.contains("status 3"), "{message}");
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    let log = std::fs::read_to_string(work.join("system_build/tree/order.log")).unwrap();
+    assert!(!log.contains("system.dev.sh"), "nothing after the failing script runs");
+}
