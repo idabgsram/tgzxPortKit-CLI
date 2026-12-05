@@ -371,7 +371,7 @@ impl ErofsBuilder {
         let ft = node.mode & S_IFMT;
         let is_dir = ft == S_IFDIR;
 
-        let xattrs = src.xattrs(node.id).unwrap_or_default();
+        let xattrs = src.xattrs(node.id)?;
         let mut info = NodeInfo {
             nid: 0,
             src_id: node.id,

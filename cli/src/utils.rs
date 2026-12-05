@@ -13,6 +13,7 @@ use tgzx_fs::erofs::ErofsImage;
 use tgzx_fs::ext4::creator::Ext4Creator;
 use tgzx_fs::ext4::Ext4Image;
 use tgzx_fs::lp::{LpGroup, LpMakeArgs, LpPartition};
+use tgzx_fs::backing::{ensure_free_space, PendingOutput};
 use tgzx_fs::sparse::RawView;
 use tgzx_fs::{FileNode, FileSource};
 
@@ -311,6 +312,7 @@ fn lpunpack(sup: &Path, outdir: &Path, only: &[String], json_out: bool) -> Resul
     } else {
         std::fs::create_dir_all(outdir)?;
         for n in only {
+            tgzx_fs::lp::check_partition_name(n)?;
             tgzx_fs::lp::lpunpack_partition(sup, n, &outdir.join(format!("{n}.img")))?;
         }
         only.to_vec()
@@ -504,6 +506,13 @@ fn count_nodes(n: &FileNode) -> u64 {
     1 + n.children.iter().map(count_nodes).sum::<u64>()
 }
 
+/// Bytes the ext4 image will allocate: file data in 4 KiB blocks, one block per node
+/// for directories, symlinks and xattrs, plus 64 MiB for metadata.
+fn ext4_data_bytes(node: &FileNode) -> u64 {
+    let own = if node.mode & 0o170000 == 0o100000 { node.size.div_ceil(4096) * 4096 } else { 0 } + 4096;
+    own + node.children.iter().map(ext4_data_bytes).sum::<u64>() + if node.depth == 0 { 64 << 20 } else { 0 }
+}
+
 fn convert(input: &Path, output: &Path, to: FsKind, size: Option<u64>, compress: bool, json_out: bool) -> Result<()> {
     let fs = Fs::open(input)?;
     let tree = fs.tree()?;
@@ -516,14 +525,17 @@ fn convert(input: &Path, output: &Path, to: FsKind, size: Option<u64>, compress:
         FsKind::Ext4 => {
             let size = size.unwrap_or_else(|| ext4_size_for(&tree));
             let files = u32::try_from(count_nodes(&tree)).context("too many files")?;
-            let mut c = Ext4Creator::create_in_file(output, size, files)?;
-            let src = fs.source();
-            let reader = |id: u32, w: &mut dyn Write| src.read_to(id as u64, w);
-            let r = c.copy_tree_from(&tree, 2, &reader).and_then(|_| c.finish_file());
-            if let Err(e) = r {
-                let _ = std::fs::remove_file(output);
-                return Err(e).with_context(|| format!("ext4 image of {size} bytes; pass a larger --size?"));
-            }
+            // The image is written through a mapping, where a full disk would kill the
+            // process: check the space for the data first, and build under a temporary
+            // name so the output path only ever holds a finished image.
+            let pending = PendingOutput::new(output)?;
+            let dir = pending.path().parent().map(Path::to_path_buf).unwrap_or_default();
+            ensure_free_space(&dir, ext4_data_bytes(&tree))?;
+            let mut c = Ext4Creator::create_in_file(pending.path(), size, files)?;
+            c.copy_tree_from(&tree, 2, fs.source())
+                .and_then(|_| c.finish_file())
+                .with_context(|| format!("ext4 image of {size} bytes; pass a larger --size?"))?;
+            pending.commit(output)?;
         }
     }
     done(json_out, json!({ "output": output }))

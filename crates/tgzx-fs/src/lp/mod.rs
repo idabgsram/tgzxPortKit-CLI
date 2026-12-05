@@ -37,7 +37,7 @@ pub mod parser;
 pub mod builder;
 
 #[allow(unused_imports)]
-pub use builder::{lpmake, lpunpack, lpunpack_partition, LpGroup, LpMakeArgs, LpPartition};
+pub use builder::{check_partition_name, lpmake, lpunpack, lpunpack_partition, LpGroup, LpMakeArgs, LpPartition};
 #[allow(unused_imports)]
 pub use parser::open_super_img;
 #[allow(unused_imports)]

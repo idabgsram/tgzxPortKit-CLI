@@ -403,6 +403,14 @@ impl SparseReader {
             let total_sz = u32_at(&ch, 8) as u64;
             let data_off = off + chunk_hdr;
             let len = nblk * blk;
+            let expected_sz = match ctype {
+                0xCAC1 => chunk_hdr + len,
+                0xCAC2 | 0xCAC4 => chunk_hdr + 4,
+                _ => chunk_hdr,
+            };
+            if total_sz != expected_sz || off + total_sz > file_len {
+                return Err(FsError::InvalidFormat(format!("sparse chunk {i} malformed or past end of file")));
+            }
             let kind = match ctype {
                 0xCAC1 => {
                     if total_sz != chunk_hdr + len || data_off + len > file_len {
@@ -425,13 +433,13 @@ impl SparseReader {
                     chunks.push(Chunk { start: raw, len, kind });
                 }
                 raw += len;
+                if raw > total_blks * blk {
+                    return Err(FsError::InvalidFormat("sparse chunks exceed the header's block count".into()));
+                }
             }
             off += total_sz;
         }
         let raw_size = total_blks * blk;
-        if raw > raw_size {
-            return Err(FsError::InvalidFormat("sparse chunks exceed the header's block count".into()));
-        }
         if raw < raw_size {
             chunks.push(Chunk { start: raw, len: raw_size - raw, kind: ChunkKind::DontCare });
         }

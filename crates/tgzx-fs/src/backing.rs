@@ -29,6 +29,7 @@ impl Backing {
             .create(true)
             .truncate(true)
             .open(path)?;
+        mark_sparse(&file)?;
         file.set_len(len)?;
         Self::map(file, path)
     }
@@ -102,5 +103,88 @@ impl DerefMut for Backing {
             Backing::Mem(v) => v,
             Backing::File { map, .. } => map,
         }
+    }
+}
+
+/// Marks `file` sparse where the filesystem needs it (NTFS), so `set_len` and skipped
+/// ranges leave holes instead of allocating zeros. No-op elsewhere.
+pub fn mark_sparse(file: &File) -> FsResult<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        let mut ret = 0u32;
+        // SAFETY: valid handle owned by `file`; no in/out buffers.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle() as _,
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = file;
+    Ok(())
+}
+
+/// Fails with an I/O error if the filesystem holding `dir` has less than `needed`
+/// bytes available. File-backed (mapped) writers check this first: running out of
+/// space while writing through a mapping kills the process instead of returning an error.
+pub fn ensure_free_space(dir: &Path, needed: u64) -> FsResult<()> {
+    let avail = fs4::available_space(dir)?;
+    if avail < needed {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            format!("not enough free space in {}: need {needed} bytes, {avail} free", dir.display()),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// An output written under a temporary name next to its final path and renamed into
+/// place by [`commit`](Self::commit): a failed or killed run never leaves a partial
+/// file at the final path. Dropped without commit, the temporary file is removed.
+pub struct PendingOutput {
+    temp: tempfile::TempPath,
+    pub file: File,
+}
+
+impl PendingOutput {
+    pub fn new(path: &Path) -> FsResult<Self> {
+        let dir = match path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        let (file, temp) = tempfile::Builder::new().prefix(".tgzx-").suffix(".part").tempfile_in(dir)?.into_parts();
+        Ok(Self { temp, file })
+    }
+
+    /// Path of the temporary file.
+    pub fn path(&self) -> &Path {
+        &self.temp
+    }
+
+    /// Syncs the data and renames the file to `path` (replacing it), mode 0644 on Unix.
+    pub fn commit(self, path: &Path) -> FsResult<()> {
+        self.file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            self.file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        }
+        drop(self.file);
+        self.temp.persist(path).map_err(|e| crate::FsError::Io(e.error))?;
+        Ok(())
     }
 }

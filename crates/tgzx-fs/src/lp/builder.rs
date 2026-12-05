@@ -45,6 +45,17 @@ pub struct LpPartition {
 
 // ── lpmake entry point ────────────────────────────────────────────────────────
 
+/// Partition names become file names (lpunpack): only `[A-Za-z0-9_.-]`, at most 36
+/// bytes (the LP name field), and not "." or "..".
+pub fn check_partition_name(name: &str) -> FsResult<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 36
+        && name != "."
+        && name != ".."
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+    if ok { Ok(()) } else { Err(FsError::InvalidFormat(format!("invalid partition name {name:?}"))) }
+}
+
 /// Build a super.img from scratch.
 ///
 /// Writes LP metadata followed by the raw partition data.
@@ -55,9 +66,10 @@ pub fn lpmake(args: &LpMakeArgs, output: &Path) -> FsResult<()> {
         return Err(FsError::InvalidFormat("metadata_slots must be >= 1".into()));
     }
     for p in &args.partitions {
-        if p.size % 512 != 0 {
+        check_partition_name(&p.name)?;
+        if p.size % 4096 != 0 {
             return Err(FsError::InvalidFormat(
-                format!("Partition '{}' size {} is not a multiple of 512", p.name, p.size),
+                format!("Partition '{}' size {} is not a multiple of 4096", p.name, p.size),
             ));
         }
         if !args.groups.iter().any(|g| g.name == p.group) {
@@ -196,8 +208,9 @@ fn write_raw_super(
 ) -> FsResult<()> {
     use std::io::{BufWriter, Seek, SeekFrom};
 
-    let file = std::fs::File::create(output)?;
-    let mut f = BufWriter::with_capacity(4 << 20, file);
+    let pending = crate::backing::PendingOutput::new(output)?;
+    crate::backing::mark_sparse(&pending.file)?;
+    let mut f = BufWriter::with_capacity(4 << 20, &pending.file);
     let meta = metadata_region(geom_bytes, blob, args, data_start);
     f.write_all(&meta)?;
 
@@ -214,7 +227,7 @@ fn write_raw_super(
     }
     let file = f.into_inner().map_err(|e| FsError::Io(e.into_error()))?;
     file.set_len(args.device_size)?;
-    Ok(())
+    pending.commit(output)
 }
 
 /// Reserved block, both geometry copies, primary + backup metadata slots, zero-padded to
@@ -248,7 +261,8 @@ fn write_sparse_super(
     use std::io::BufWriter;
     const BS: u64 = 4096;
     let total_blocks = (args.device_size / BS) as u32;
-    let mut sp = crate::sparse::SparseWriter::new(BufWriter::with_capacity(4 << 20, std::fs::File::create(output)?), BS as u32, total_blocks)?;
+    let pending = crate::backing::PendingOutput::new(output)?;
+    let mut sp = crate::sparse::SparseWriter::new(BufWriter::with_capacity(4 << 20, &pending.file), BS as u32, total_blocks)?;
 
     // Metadata region: zero blocks may be DONT_CARE.
     let meta = metadata_region(geom_bytes, blob, args, data_start);
@@ -296,7 +310,8 @@ fn write_sparse_super(
     if (total_blocks as u64) > used {
         sp.dont_care((total_blocks as u64 - used) as u32)?;
     }
-    sp.finish(total_blocks)
+    sp.finish(total_blocks)?;
+    pending.commit(output)
 }
 
 // ── Internal: metadata blob construction ─────────────────────────────────────
@@ -410,6 +425,7 @@ pub fn lpunpack(super_img: &Path, output_dir: &Path) -> FsResult<Vec<String>> {
         if meta.partition_extents(p).is_empty() {
             continue;
         }
+        check_partition_name(&p.name)?;
         extract_partition(&mut view, &meta, p, &output_dir.join(format!("{}.img", p.name)))?;
         out_names.push(p.name.clone());
     }
@@ -433,7 +449,8 @@ fn extract_partition(
     p: &LpMetadataPartition,
     output: &Path,
 ) -> FsResult<u64> {
-    let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(output)?);
+    let pending = crate::backing::PendingOutput::new(output)?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, &pending.file);
     let mut total = 0u64;
     for ext in meta.partition_extents(p) {
         if ext.target_type != LP_TARGET_TYPE_LINEAR {
@@ -446,6 +463,8 @@ fn extract_partition(
         total += ext.size_bytes();
     }
     out.flush()?;
+    drop(out);
+    pending.commit(output)?;
     Ok(total)
 }
 

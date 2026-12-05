@@ -21,6 +21,11 @@ bzip2-rs = "0.1"
 rsa = { version = "0.9", features = ["pem", "sha2"] }
 time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
 
+fs4 = { version = "0.13", features = ["sync"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl"] }
+
 [build-dependencies]
 prost-build = "0.13"
 

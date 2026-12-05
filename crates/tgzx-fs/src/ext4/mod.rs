@@ -288,10 +288,7 @@ impl Ext4Image {
         creator: &mut creator::Ext4Creator,
         node: &FileNode,
     ) -> FsResult<()> {
-        let reader = |ino: u32, out: &mut dyn std::io::Write| -> FsResult<u64> {
-            self.read_file_to(ino, out)
-        };
-        creator.copy_tree_from(node, types::ROOT_INODE, &reader)
+        creator.copy_tree_from(node, types::ROOT_INODE, self)
     }
 
     /// Image data for raw access

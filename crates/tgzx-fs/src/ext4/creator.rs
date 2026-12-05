@@ -345,6 +345,19 @@ impl Ext4Creator {
         use super::superblock::Superblock;
 
         let sb = Superblock::parse(&data)?;
+        // Dedup'd images share blocks between inodes: in-place writes would corrupt them.
+        if sb.feature_ro_compat & 0x4000 != 0 {
+            return Err(FsError::UnsupportedFeature(
+                "ext4 shared_blocks (deduplicated image; unshare with e2fsck -E unshare_blocks)".into(),
+            ));
+        }
+        let image_bytes = sb.blocks_count.checked_mul(sb.block_size as u64);
+        if image_bytes.is_none_or(|n| n > data.len() as u64) {
+            return Err(FsError::InvalidFormat(format!(
+                "ext4 image is truncated: superblock describes {} blocks of {} bytes, file has {} bytes",
+                sb.blocks_count, sb.block_size, data.len()
+            )));
+        }
         let block_size = sb.block_size;
         let total_blocks = sb.blocks_count;
         let blocks_per_group = sb.blocks_per_group;
@@ -921,6 +934,82 @@ impl Ext4Creator {
 
     // ── Delete operations ────────────────────────────────────────────
 
+    /// Free blocks over all groups (from the block bitmaps).
+    pub fn free_blocks_count(&mut self) -> u64 {
+        self.update_superblock_counts();
+        let lo = le_u32(&self.data, 1024 + 0x0C) as u64;
+        let hi = if self.desc_size > 32 { le_u32(&self.data, 1024 + 0x158) as u64 } else { 0 };
+        (hi << 32) | lo
+    }
+
+    /// Replaces all extended attributes of `ino` with `xattrs` (full names such as
+    /// "security.capability"). They go into the inode body when they fit, otherwise into
+    /// one xattr block.
+    pub fn set_xattrs(&mut self, ino: u32, xattrs: &std::collections::HashMap<String, Vec<u8>>) -> FsResult<()> {
+        let mut entries: Vec<(u8, &[u8], &[u8])> = Vec::with_capacity(xattrs.len());
+        for (name, value) in xattrs {
+            let (index, suffix) = xattr_name_index(name)?;
+            entries.push((index, suffix, value));
+        }
+        // Order used by ext4 for block entries (index, name length, name).
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.len().cmp(&b.1.len())).then(a.1.cmp(b.1)));
+
+        let inode_off = self.inode_offset(ino)?;
+        self.release_xattr_block(ino)?;
+        let ibody_start = inode_off + 128 + EXTRA_ISIZE as usize;
+        let ibody_end = inode_off + self.inode_size as usize;
+        self.data[ibody_start.min(ibody_end)..ibody_end].fill(0);
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let pad4 = |n: usize| (n + 3) & !3;
+        let names: usize = entries.iter().map(|e| pad4(16 + e.1.len())).sum();
+        let values: usize = entries.iter().map(|e| pad4(e.2.len())).sum();
+
+        if ibody_end > ibody_start && 4 + names + 4 + values <= ibody_end - ibody_start {
+            write_u32(&mut self.data, ibody_start, XATTR_MAGIC);
+            let base = ibody_start + 4;
+            let area = ibody_end - base;
+            write_xattr_entries(&mut self.data[base..ibody_end], 0, area, &entries, false);
+            return Ok(());
+        }
+
+        let bs = self.block_size as usize;
+        if 32 + names + 4 + values > bs {
+            return Err(FsError::InvalidFormat(format!("xattrs of inode {ino} do not fit in one block")));
+        }
+        let blk = self.allocate_blocks(1)?;
+        let start = blk as usize * bs;
+        let block = &mut self.data[start..start + bs];
+        block.fill(0);
+        write_u32(block, 0, XATTR_MAGIC);
+        write_u32(block, 4, 1); // h_refcount
+        write_u32(block, 8, 1); // h_blocks
+        let hash = write_xattr_entries(block, 32, bs, &entries, true);
+        write_u32(block, 16, hash); // h_hash
+        write_u32(&mut self.data, inode_off + 0x68, blk as u32);
+        write_u16(&mut self.data, inode_off + 0x76, (blk >> 32) as u16);
+        let sectors = le_u32(&self.data, inode_off + 0x1C);
+        write_u32(&mut self.data, inode_off + 0x1C, sectors + self.block_size / 512);
+        Ok(())
+    }
+
+    /// Frees the xattr block of `ino`, if any, and clears its reference.
+    fn release_xattr_block(&mut self, ino: u32) -> FsResult<()> {
+        let inode_off = self.inode_offset(ino)?;
+        let blk = le_u32(&self.data, inode_off + 0x68) as u64
+            | (le_u16(&self.data, inode_off + 0x76) as u64) << 32;
+        if blk == 0 {
+            return Ok(());
+        }
+        self.free_blocks(blk, 1)?;
+        write_u32(&mut self.data, inode_off + 0x68, 0);
+        write_u16(&mut self.data, inode_off + 0x76, 0);
+        let sectors = le_u32(&self.data, inode_off + 0x1C);
+        write_u32(&mut self.data, inode_off + 0x1C, sectors.saturating_sub(self.block_size / 512));
+        Ok(())
+    }
+
     /// Set root inode (inode 2) attributes from a source tree node.
     pub fn set_root_attrs(
         &mut self,
@@ -1104,6 +1193,7 @@ impl Ext4Creator {
 
     /// Free all blocks owned by an inode (data blocks + extent tree blocks).
     fn free_inode_blocks(&mut self, ino: u32) -> FsResult<()> {
+        self.release_xattr_block(ino)?;
         let inode_off = self.inode_offset(ino)?;
         let flags = le_u32(&self.data, inode_off + 0x20);
 
@@ -1207,13 +1297,38 @@ impl Ext4Creator {
 
     // ── Copy tree from source Ext4Image ──────────────────────────────
 
-    /// Copy an entire file tree from a source Ext4Image (via its FileNode tree).
-    /// `source_reader` is a closure that reads file content given an inode number.
+    /// Copy an entire file tree (a `FileNode` tree of `source`) below `parent_ino`.
+    /// File content and every extended attribute (not only SELinux contexts, also
+    /// security.capability and others) are taken from `source`.
     pub fn copy_tree_from(
         &mut self,
         node: &FileNode,
         parent_ino: u32,
-        source_reader: &dyn Fn(u32, &mut dyn std::io::Write) -> FsResult<u64>,
+        source: &dyn crate::FileSource,
+    ) -> FsResult<()> {
+        self.copy_tree_inner(node, parent_ino, source)?;
+        self.copy_extra_xattrs(node.id, parent_ino, source)
+    }
+
+    /// Writes the xattrs of source node `src_id` to `ino` byte for byte, unless they are
+    /// exactly what creating the inode already wrote (the SELinux context plus a NUL).
+    fn copy_extra_xattrs(&mut self, src_id: u64, ino: u32, source: &dyn crate::FileSource) -> FsResult<()> {
+        let xa = source.xattrs(src_id)?;
+        let as_created = match xa.get("security.selinux") {
+            Some(v) => xa.len() == 1 && v.last() == Some(&0) && !v[..v.len() - 1].contains(&0),
+            None => xa.is_empty(),
+        };
+        if !as_created {
+            self.set_xattrs(ino, &xa)?;
+        }
+        Ok(())
+    }
+
+    fn copy_tree_inner(
+        &mut self,
+        node: &FileNode,
+        parent_ino: u32,
+        source: &dyn crate::FileSource,
     ) -> FsResult<()> {
         // Set attributes on parent_ino from the source node
         // (mode, uid, gid, mtime, SELinux) — especially important for root inode
@@ -1226,7 +1341,6 @@ impl Ext4Creator {
         }
 
         for child in &node.children {
-            let child_ino_src = child.id as u32;
             let file_type = child.mode & S_IFMT;
             let perm = child.mode & 0o7777;
             let selinux = child.selinux.as_deref();
@@ -1242,14 +1356,15 @@ impl Ext4Creator {
                         child.mtime,
                         selinux,
                     )?;
-                    self.copy_tree_from(child, dir_ino, source_reader)?;
+                    self.copy_tree_inner(child, dir_ino, source)?;
+                    self.copy_extra_xattrs(child.id, dir_ino, source)?;
                 }
                 S_IFLNK => {
                     let target = child
                         .symlink_target
                         .as_deref()
                         .unwrap_or("");
-                    self.add_symlink_with_mode(
+                    let ino = self.add_symlink_with_mode(
                         parent_ino,
                         &child.name,
                         target,
@@ -1259,22 +1374,24 @@ impl Ext4Creator {
                         child.mtime,
                         selinux,
                     )?;
+                    self.copy_extra_xattrs(child.id, ino, source)?;
                 }
                 S_IFREG => {
-                    self.add_file_sink(
+                    let ino = self.add_file_sink(
                         parent_ino,
                         &child.name,
                         child.size,
-                        &mut |w| source_reader(child_ino_src, w),
+                        &mut |w| source.read_to(child.id, w),
                         perm,
                         child.uid,
                         child.gid,
                         child.mtime,
                         selinux,
                     )?;
+                    self.copy_extra_xattrs(child.id, ino, source)?;
                 }
                 S_IFBLK | S_IFCHR | S_IFIFO | S_IFSOCK => {
-                    self.add_special(
+                    let ino = self.add_special(
                         parent_ino,
                         &child.name,
                         child.mode,
@@ -1284,6 +1401,7 @@ impl Ext4Creator {
                         0, // device number not preserved in FileNode
                         selinux,
                     )?;
+                    self.copy_extra_xattrs(child.id, ino, source)?;
                 }
                 _ => {
                     // Unknown file type, skip
@@ -2572,6 +2690,62 @@ impl Ext4Creator {
 // ══════════════════════════════════════════════════════════════════════
 // Tests
 // ══════════════════════════════════════════════════════════════════════
+
+/// Splits a full xattr name into the ext4 name index and the stored suffix.
+fn xattr_name_index(name: &str) -> FsResult<(u8, &[u8])> {
+    let table: [(&str, u8); 6] = [
+        ("system.posix_acl_access", 2),
+        ("system.posix_acl_default", 3),
+        ("security.", XATTR_INDEX_SECURITY),
+        ("trusted.", XATTR_INDEX_TRUSTED),
+        ("user.", XATTR_INDEX_USER),
+        ("system.", 7),
+    ];
+    for (prefix, index) in table {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            if (index == 2 || index == 3) && !rest.is_empty() {
+                continue; // e.g. "system.posix_acl_accessX" belongs to "system."
+            }
+            if rest.len() > 255 {
+                return Err(FsError::InvalidFormat(format!("xattr name too long: {name}")));
+            }
+            return Ok((index, rest.as_bytes()));
+        }
+    }
+    Err(FsError::UnsupportedFeature(format!("xattr namespace of '{name}'")))
+}
+
+/// Writes xattr entries at `buf[entries_at..]` and their values at the end of
+/// `buf[..end]`. Value offsets are relative to `entries_at` for the inode body and to
+/// the block start for an xattr block. Returns the block hash (ext4_xattr_rehash).
+fn write_xattr_entries(buf: &mut [u8], entries_at: usize, end: usize, entries: &[(u8, &[u8], &[u8])], in_block: bool) -> u32 {
+    let mut pos = entries_at;
+    let mut value_end = end;
+    let mut block_hash = 0u32;
+    for (index, name, value) in entries {
+        let padded = (value.len() + 3) & !3;
+        value_end -= padded;
+        buf[value_end..value_end + value.len()].copy_from_slice(value);
+        let offs = if in_block { value_end } else { value_end - entries_at };
+        let mut hash = 0u32;
+        for &c in *name {
+            hash = (hash << 5) ^ (hash >> 27) ^ (c as i8 as i32 as u32);
+        }
+        for w in buf[value_end..value_end + padded].chunks(4) {
+            hash = (hash << 16) ^ (hash >> 16) ^ u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        }
+        buf[pos] = name.len() as u8;
+        buf[pos + 1] = *index;
+        buf[pos + 2..pos + 4].copy_from_slice(&(offs as u16).to_le_bytes());
+        buf[pos + 4..pos + 8].fill(0); // e_value_inum
+        buf[pos + 8..pos + 12].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        buf[pos + 12..pos + 16].copy_from_slice(&(if in_block { hash } else { 0 }).to_le_bytes());
+        buf[pos + 16..pos + 16 + name.len()].copy_from_slice(name);
+        pos += (16 + name.len() + 3) & !3;
+        block_hash = (block_hash << 16) ^ (block_hash >> 16) ^ hash;
+    }
+    block_hash
+}
 
 #[cfg(test)]
 mod tests {
