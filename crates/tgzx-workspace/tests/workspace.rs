@@ -119,3 +119,67 @@ fn host_path_rejects_escape() {
         assert!(matches!(ws.host_path(bad), Err(WsError::BadPath(_))), "{bad}");
     }
 }
+
+fn ctx_entry(path: &str, kind: Kind, ctx: &[u8]) -> Entry {
+    let mut e = entry(path, kind);
+    e.xattrs.insert("security.selinux".into(), ctx.to_vec());
+    e
+}
+
+#[test]
+fn reconcile_follows_host_changes() {
+    let t = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(&t.path().join("ws")).unwrap();
+    ws.put(&ctx_entry("", Kind::Dir, b"u:object_r:root_file:s0\0")).unwrap();
+    ws.put(&ctx_entry("etc", Kind::Dir, b"u:object_r:system_file:s0")).unwrap();
+    std::fs::create_dir_all(ws.host_path("etc").unwrap()).unwrap();
+    for f in ["etc/gone", "etc/keep"] {
+        ws.put(&entry(f, Kind::File)).unwrap();
+        std::fs::write(ws.host_path(f).unwrap(), b"x").unwrap();
+    }
+    ws.put(&entry("etc/old", Kind::Dir)).unwrap();
+    ws.put(&entry("etc/old/sub", Kind::File)).unwrap();
+    let mut link = entry("etc/link", Kind::Symlink);
+    link.target = Some("/system/x".into());
+    ws.put(&link).unwrap();
+    std::fs::write(ws.host_path("etc/link").unwrap(), b"").unwrap(); // placeholder
+    let mut link2 = entry("etc/link2", Kind::Symlink);
+    link2.target = Some("/system/y".into());
+    ws.put(&link2).unwrap();
+    std::fs::write(ws.host_path("etc/link2").unwrap(), b"real content").unwrap(); // overwritten by a script
+
+    std::fs::remove_file(ws.host_path("etc/gone").unwrap()).unwrap();
+    std::fs::write(ws.host_path("etc/new").unwrap(), b"n").unwrap();
+    std::fs::create_dir_all(ws.host_path("etc/nd/deep").unwrap()).unwrap();
+    std::fs::write(ws.host_path("top").unwrap(), b"t").unwrap();
+
+    let st = ws.reconcile().unwrap();
+    assert!(ws.get("etc/gone").unwrap().is_none());
+    assert!(ws.get("etc/old").unwrap().is_none() && ws.get("etc/old/sub").unwrap().is_none());
+    assert_eq!(ws.get("etc/link").unwrap().unwrap().kind, Kind::Symlink);
+    assert_eq!(ws.get("etc/link2").unwrap().unwrap().kind, Kind::File);
+    assert_eq!(st.replaced, vec!["etc/link2".to_string()]);
+    let n = ws.get("etc/new").unwrap().unwrap();
+    assert_eq!((n.kind, n.mode, n.uid, n.gid), (Kind::File, 0o644, 0, 0));
+    assert_eq!(n.xattrs["security.selinux"], b"u:object_r:system_file:s0");
+    let d = ws.get("etc/nd/deep").unwrap().unwrap();
+    assert_eq!((d.kind, d.mode), (Kind::Dir, 0o755));
+    assert_eq!(d.xattrs["security.selinux"], b"u:object_r:system_file:s0");
+    assert_eq!(ws.get("top").unwrap().unwrap().xattrs["security.selinux"], b"u:object_r:root_file:s0\0");
+    assert_eq!(st.added, 4);
+    assert_eq!(st.removed, 3);
+    // A second pass finds nothing to do.
+    let again = ws.reconcile().unwrap();
+    assert_eq!((again.added, again.removed, again.replaced.len()), (0, 0, 0));
+}
+
+#[test]
+fn subtree_lists_path_and_descendants() {
+    let t = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(&t.path().join("ws")).unwrap();
+    for (p, k) in [("a", Kind::Dir), ("a/b", Kind::File), ("ab", Kind::File), ("a/c", Kind::Symlink)] {
+        ws.put(&entry(p, k)).unwrap();
+    }
+    let got: Vec<String> = ws.subtree("a").unwrap().into_iter().map(|e| e.path).collect();
+    assert_eq!(got, ["a", "a/b", "a/c"]);
+}

@@ -55,9 +55,6 @@ impl Roots {
         if p == "/dev/null" {
             return Ok(Resolved::DevNull);
         }
-        if p == "/tmp" || p.starts_with("/tmp/") {
-            return Ok(Resolved::Scratch(normalize(&self.scratch.join(p[4..].trim_start_matches('/')))));
-        }
         let full = normalize(&cwd.join(p));
         for (i, t) in self.trees.iter().enumerate() {
             if let Ok(rest) = full.strip_prefix(t) {
@@ -70,6 +67,11 @@ impl Roots {
         }
         if self.readonly.iter().any(|r| full.starts_with(r)) {
             return Ok(Resolved::ReadOnly(full));
+        }
+        // Scripts' own /tmp files land in the run's scratch dir (roots under the host's
+        // /tmp were matched above).
+        if p == "/tmp" || p.starts_with("/tmp/") {
+            return Ok(Resolved::Scratch(normalize(&self.scratch.join(p[4..].trim_start_matches('/')))));
         }
         Err(format!("{p}: outside the workspaces and resources"))
     }

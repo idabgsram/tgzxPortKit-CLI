@@ -38,6 +38,8 @@ pub type Sh = Shell<Ext>;
 /// State shared by every shell of one run (top-level, subshells, nested scripts).
 pub(crate) struct RunCtx {
     pub roots: Roots,
+    /// The run's workspaces, in `RunOptions::workspaces` order (index = `Resolved::Ws::ws_index`).
+    pub ws: Mutex<Vec<tgzx_workspace::Workspace>>,
     /// Dirs nested scripts may come from: resources plus the top script's dir.
     script_roots: Vec<PathBuf>,
     bin_dir: PathBuf,
@@ -63,7 +65,7 @@ impl RunCtx {
         self.sink.lock().unwrap().warnings.push(d);
     }
 
-    fn set_error(&self, d: Diag) {
+    pub fn set_error(&self, d: Diag) {
         let mut s = self.sink.lock().unwrap();
         if s.error.is_none() {
             s.error = Some(d);
@@ -189,8 +191,13 @@ pub fn run_script(script: &Path, args: &[String], opts: &RunOptions) -> Result<R
     if let Ok(d) = script_dir.canonicalize() {
         script_roots.push(d);
     }
+    let mut wss = Vec::new();
+    for w in &opts.workspaces {
+        wss.push(tgzx_workspace::Workspace::open(w).map_err(|e| ShError::Setup(format!("{}: {e}", w.display())))?);
+    }
     let ctx = Arc::new(RunCtx {
         roots: Roots::new(&opts.workspaces, &opts.resources, &opts.scratch),
+        ws: Mutex::new(wss),
         script_roots,
         bin_dir: bin_dir.clone(),
         host_java,

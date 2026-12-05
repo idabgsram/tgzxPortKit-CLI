@@ -10,9 +10,10 @@ mod extract;
 
 pub use build::{build_erofs, build_ext4};
 
+
 pub use extract::{extract_image, extract_image_checked, extract_tree, host_is_case_insensitive, host_name_problems, ExtractStats};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -277,6 +278,192 @@ impl Workspace {
             let end = v.iter().position(|&b| b == 0).unwrap_or(v.len());
             String::from_utf8_lossy(&v[..end]).into_owned()
         }))
+    }
+}
+
+/// What [`Workspace::reconcile`] changed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReconcileStats {
+    /// Entries created for host objects that had none.
+    pub added: u64,
+    /// Entries removed because their host object is gone.
+    pub removed: u64,
+    /// Paths whose entry was replaced because the host object there changed type
+    /// (e.g. a script wrote a file over a symlink's placeholder).
+    pub replaced: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostKind {
+    File { empty: bool },
+    Dir,
+}
+
+fn walk_host(dir: &Path, prefix: &str, out: &mut BTreeMap<String, HostKind>) -> WsResult<()> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+        let m = std::fs::symlink_metadata(e.path())?;
+        if m.is_dir() {
+            out.insert(rel.clone(), HostKind::Dir);
+            walk_host(&e.path(), &rel, out)?;
+        } else if m.is_file() {
+            out.insert(rel, HostKind::File { empty: m.len() == 0 });
+        }
+    }
+    Ok(())
+}
+
+fn now() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32)
+}
+
+/// Parent of a relative path ("" for top-level names), `None` for the root.
+pub fn parent_rel(rel: &str) -> Option<&str> {
+    if rel.is_empty() {
+        None
+    } else {
+        Some(rel.rfind('/').map_or("", |i| &rel[..i]))
+    }
+}
+
+impl Workspace {
+    /// `rel` and everything below it, sorted by path, with xattrs.
+    pub fn subtree(&self, rel: &str) -> WsResult<Vec<Entry>> {
+        check_rel(rel)?;
+        let like = db::below(rel);
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {} FROM entries WHERE (path = ?1 OR path LIKE ?2 ESCAPE '\\') ORDER BY path",
+            db::COLS
+        ))?;
+        let mut out = st.query_map(params![rel, like], db::row_to_entry)?.collect::<Result<Vec<_>, _>>()?;
+        if rel.is_empty() {
+            // LIKE '%' already matched everything, including the root.
+            out.dedup_by(|a, b| a.path == b.path);
+        }
+        for e in &mut out {
+            e.xattrs = db::xattrs(&self.conn, &e.path)?;
+        }
+        Ok(out)
+    }
+
+    /// Raw `security.selinux` of the nearest entry at or above `rel` that has one.
+    pub fn inherited_selinux(&self, rel: &str) -> WsResult<Option<Vec<u8>>> {
+        let mut cur = Some(rel);
+        while let Some(p) = cur {
+            let v: Option<Vec<u8>> = self
+                .conn
+                .prepare_cached("SELECT value FROM xattrs WHERE path = ?1 AND name = 'security.selinux'")?
+                .query_row(params![p], |r| r.get(0))
+                .optional()?;
+            if v.is_some() {
+                return Ok(v);
+            }
+            cur = parent_rel(p);
+        }
+        Ok(None)
+    }
+
+    /// Entry with default metadata for a new object at `rel`: 0755 dirs, 0777 symlinks,
+    /// 0644 otherwise, owner 0:0, mtime now, SELinux context of the nearest ancestor.
+    pub fn default_entry(&self, rel: &str, kind: Kind) -> WsResult<Entry> {
+        check_rel(rel)?;
+        let mut xattrs = BTreeMap::new();
+        if let Some(ctx) = parent_rel(rel).map(|p| self.inherited_selinux(p)).transpose()?.flatten() {
+            xattrs.insert("security.selinux".to_string(), ctx);
+        }
+        Ok(Entry {
+            path: rel.to_string(),
+            kind,
+            mode: match kind {
+                Kind::Dir => 0o755,
+                Kind::Symlink => 0o777,
+                _ => 0o644,
+            },
+            uid: 0,
+            gid: 0,
+            mtime: now(),
+            target: None,
+            rdev: 0,
+            xattrs,
+            source: None,
+        })
+    }
+
+    /// Writes the empty host file that stands for a symlink or special file, so that
+    /// shell globs see it. Its entry in meta.db stays the truth.
+    pub fn write_placeholder(&self, rel: &str) -> WsResult<()> {
+        let host = self.host_path(rel)?;
+        if host.is_dir() {
+            std::fs::remove_dir_all(&host)?;
+        }
+        std::fs::write(&host, b"")?;
+        Ok(())
+    }
+
+    /// Brings meta.db in line with `tree/` after changes made on the host (shell
+    /// redirects, a script stopped half-way): host objects without an entry get a
+    /// default one, entries whose file or dir is gone are removed with their
+    /// descendants, and an object of another type where a symlink/special entry's
+    /// placeholder was replaces that entry. Missing placeholders are recreated.
+    pub fn reconcile(&mut self) -> WsResult<ReconcileStats> {
+        let mut host = BTreeMap::new();
+        walk_host(&self.tree, "", &mut host)?;
+        let entries: Vec<(String, Kind)> = {
+            let mut st = self.conn.prepare("SELECT path, kind FROM entries WHERE path <> '' ORDER BY path")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, Kind::from_i64(r.get(1)?))))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut st = ReconcileStats::default();
+        let mut gone: Option<String> = None;
+        for (path, kind) in &entries {
+            if let Some(g) = &gone {
+                if path.starts_with(g.as_str()) && path.as_bytes().get(g.len()) == Some(&b'/') {
+                    continue; // already removed with its ancestor
+                }
+            }
+            let h = host.get(path).copied();
+            let action = match (kind, h) {
+                (Kind::File, Some(HostKind::File { .. })) | (Kind::Dir, Some(HostKind::Dir)) => None,
+                (Kind::File | Kind::Dir, None) => Some(false),
+                (Kind::File | Kind::Dir, Some(_)) => Some(true),
+                (_, Some(HostKind::File { empty: true })) => None,
+                (_, None) => {
+                    self.write_placeholder(path)?;
+                    None
+                }
+                (_, Some(_)) => Some(true),
+            };
+            match action {
+                None => {}
+                Some(replace) => {
+                    let n = self.remove_tree(path)?;
+                    if replace {
+                        st.replaced.push(path.clone());
+                    } else {
+                        st.removed += n;
+                    }
+                    gone = Some(path.clone());
+                }
+            }
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        for (path, h) in &host {
+            if db::get(&tx, path)?.is_some() {
+                continue;
+            }
+            let kind = if *h == HostKind::Dir { Kind::Dir } else { Kind::File };
+            let e = self.default_entry(path, kind)?;
+            db::put(&tx, &e)?;
+            if !st.replaced.contains(path) {
+                st.added += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(st)
     }
 }
 

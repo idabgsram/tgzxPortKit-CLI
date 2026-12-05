@@ -34,6 +34,8 @@ macro_rules! raw_builtin {
     };
 }
 
+mod files;
+
 /// The builtin table: brush's bash set plus ours (ours win on name clashes).
 pub(crate) fn table() -> HashMap<String, Registration<Ext>> {
     let mut m = brush_builtins::default_builtins::<Ext>(brush_builtins::BuiltinSet::BashMode);
@@ -41,15 +43,26 @@ pub(crate) fn table() -> HashMap<String, Registration<Ext>> {
     m.insert("sudo".into(), Registration::of::<Sudo>());
     m.insert("cat".into(), Registration::of::<Cat>());
     m.insert("dirname".into(), Registration::of::<Dirname>());
+    files::register(&mut m);
     m.insert("basename".into(), Registration::of::<Basename>());
     m
+}
+
+/// A diagnostic for the running builtin; the line comes from the call stack when
+/// inside a function, else from the top-level command being run.
+pub(crate) fn diag_at(ctx: &ExecutionContext<'_, Ext>, h: &Here, msg: impl Into<String>) -> crate::Diag {
+    let mut d = h.diag(&ctx.command_name, msg);
+    if let Some(l) = ctx.shell.call_stack().current_frame().and_then(|f| f.current_line()) {
+        d.line = l as u32;
+    }
+    d
 }
 
 /// Ends a builtin that failed: message to stderr, a warning for the report, status 1.
 pub(crate) fn failed(ctx: &ExecutionContext<'_, Ext>, msg: &str) -> ExecutionResult {
     let _ = writeln!(ctx.stderr(), "{}: {msg}", ctx.command_name);
     if let Some(h) = Here::of(ctx.shell) {
-        h.ctx.warn(h.diag(&ctx.command_name, msg));
+        h.ctx.warn(diag_at(ctx, h, msg));
     }
     ExecutionResult::general_error()
 }

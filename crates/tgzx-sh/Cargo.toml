@@ -8,6 +8,7 @@ license.workspace = true
 brush-core = "0.6"
 brush-builtins = "0.3"
 brush-parser = "0.5"
+tgzx-workspace = { path = "../tgzx-workspace" }
 tokio = { version = "1", features = ["rt"] }
 thiserror = "2"
 

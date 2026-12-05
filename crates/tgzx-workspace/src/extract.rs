@@ -210,8 +210,14 @@ fn extract_children(
                 st.files += 1;
                 st.bytes += n;
             }
-            Kind::Symlink => st.links += 1,
-            _ => st.special += 1,
+            Kind::Symlink => {
+                std::fs::write(&host, b"")?;
+                st.links += 1;
+            }
+            _ => {
+                std::fs::write(&host, b"")?;
+                st.special += 1;
+            }
         }
         let is_dir = e.kind == Kind::Dir;
         pending.push(e);

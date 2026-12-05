@@ -132,12 +132,12 @@ pub fn run(cmd: UtilsCommand, json_out: bool) -> Result<()> {
             done(json_out, json!({ "dir": dir, "files": st.files, "dirs": st.dirs, "links": st.links, "special": st.special, "bytes": st.bytes }))
         }
         UtilsCommand::Repack { dir, output, to, size, no_compress } => {
-            let ws = tgzx_workspace::Workspace::open(&dir)?;
+            let mut ws = tgzx_workspace::Workspace::open(&dir)?;
             match to {
                 FsKind::Ext4 => {
-                    tgzx_workspace::build_ext4(&ws, &output, size).context("building the ext4 image (pass a larger --size?)")?;
+                    tgzx_workspace::build_ext4(&mut ws, &output, size).context("building the ext4 image (pass a larger --size?)")?;
                 }
-                FsKind::Erofs => tgzx_workspace::build_erofs(&ws, &output, !no_compress)?,
+                FsKind::Erofs => tgzx_workspace::build_erofs(&mut ws, &output, !no_compress)?,
             }
             done(json_out, json!({ "output": output }))
         }

@@ -134,14 +134,16 @@ impl FileSource for Workspace {
     }
 }
 
-/// Builds an ext4 image of the workspace (size defaults to what fits).
-pub fn build_ext4(ws: &Workspace, out: &Path, size: Option<u64>) -> WsResult<u64> {
+/// Builds an ext4 image of the workspace (size defaults to what fits), reconciling first.
+pub fn build_ext4(ws: &mut Workspace, out: &Path, size: Option<u64>) -> WsResult<u64> {
+    ws.reconcile()?;
     let tree = ws.file_tree()?;
     Ok(tgzx_fs::ext4::build::build_image(&tree, ws, out, size)?)
 }
 
-/// Builds an EROFS image of the workspace (LZ4 when `compress`).
-pub fn build_erofs(ws: &Workspace, out: &Path, compress: bool) -> WsResult<()> {
+/// Builds an EROFS image of the workspace (LZ4 when `compress`), reconciling first.
+pub fn build_erofs(ws: &mut Workspace, out: &Path, compress: bool) -> WsResult<()> {
+    ws.reconcile()?;
     let tree = ws.file_tree()?;
     let mut b = ErofsBuilder::new();
     b.compress = compress;

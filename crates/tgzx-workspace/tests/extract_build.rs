@@ -74,7 +74,11 @@ pub fn assert_ws_matches(ws: &Workspace, root: &FileNode, src: &dyn FileSource) 
                 assert!(std::fs::read(&host).unwrap() == v, "{p} content");
             }
             Kind::Dir => assert!(host.is_dir(), "{p}"),
-            _ => assert!(std::fs::symlink_metadata(&host).is_err(), "{p} must not exist on host"),
+            _ => {
+                // Symlinks and special files have an empty placeholder so shell globs see them.
+                let m = std::fs::symlink_metadata(&host).unwrap_or_else(|_| panic!("{p}: placeholder missing"));
+                assert!(m.is_file() && m.len() == 0, "{p}: placeholder must be an empty file");
+            }
         }
     }
     let mut n = 0;
@@ -216,8 +220,8 @@ fn roundtrip_ext4_and_erofs_identical_metadata() {
     let st = src.build_tree().unwrap();
 
     let (e, r) = (t.path().join("b.ext4"), t.path().join("b.erofs"));
-    build_ext4(&ws, &e, None).unwrap();
-    build_erofs(&ws, &r, true).unwrap();
+    build_ext4(&mut ws, &e, None).unwrap();
+    build_erofs(&mut ws, &r, true).unwrap();
     let be = Ext4Image::open(&e).unwrap();
     assert_same_images((&st, &src), (&be.build_tree().unwrap(), &be));
     let br = ErofsImage::open(&r).unwrap();
@@ -250,7 +254,7 @@ fn big_file_streams_through_workspace() {
     std::io::copy(&mut Gen(0, N), &mut want).unwrap();
     let want = want.finalize();
     let out = t.path().join("b.erofs");
-    build_erofs(&ws, &out, true).unwrap();
+    build_erofs(&mut ws, &out, true).unwrap();
     let r = ErofsImage::open(&out).unwrap();
     let tree = r.build_tree().unwrap();
     let big = tree.children.iter().find(|c| c.name == "big").unwrap();
