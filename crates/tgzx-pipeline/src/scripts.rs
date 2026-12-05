@@ -176,3 +176,28 @@ pub fn run_all(r: &Recipe, inp: &Inputs, l: &Layout, tools: &Path, scratch: &Pat
     }
     Ok(x.runs)
 }
+
+/// Post-build scripts after the images are built: the source recipe's
+/// `post-build.<device>.sh`, then the device recipe's `post-build.sh`. They get the old
+/// arguments (`outDirectory outName recipeDir buildType toolsDirectory [deviceDir]`,
+/// `$1/$2` being `out`) and may write anywhere below `out`'s parent.
+pub fn run_post_build(r: &Recipe, out: &Path, tools: &Path) -> PResult<Vec<ScriptRun>> {
+    let parent = out.parent().unwrap_or(out).to_path_buf();
+    let name = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let opts = RunOptions {
+        cwd: r.resources.parent().unwrap_or(&r.resources).to_path_buf(),
+        workspaces: vec![],
+        resources: vec![r.resources.clone(), tools.to_path_buf()],
+        scratch: parent.clone(),
+        env: vec![],
+        aliases: vec![],
+    };
+    let mut x = Runner { opts, runs: Vec::new() };
+    let bt = r.build_type.as_str();
+    x.run(
+        r.source_dir.join(format!("post-build.{}.sh", r.device)),
+        vec![a(&parent), s(&name), a(&r.source_dir), s(bt), a(tools), a(&r.device_dir)],
+    )?;
+    x.run(r.device_dir.join("post-build.sh"), vec![a(&parent), s(&name), a(&r.device_dir), s(bt), a(tools)])?;
+    Ok(x.runs)
+}

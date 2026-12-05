@@ -9,6 +9,8 @@ tgzx-fs = { path = "../tgzx-fs" }
 tgzx-workspace = { path = "../tgzx-workspace" }
 tgzx-sh = { path = "../tgzx-sh" }
 thiserror = "2"
+brotli = "7"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3"

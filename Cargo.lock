@@ -2603,11 +2603,13 @@ dependencies = [
 name = "tgzx-pipeline"
 version = "0.1.0"
 dependencies = [
+ "brotli",
  "tempfile",
  "tgzx-fs",
  "tgzx-sh",
  "tgzx-workspace",
  "thiserror",
+ "zip",
 ]
 
 [[package]]

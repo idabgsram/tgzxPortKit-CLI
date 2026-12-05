@@ -4,6 +4,7 @@ pub mod config;
 pub mod images;
 pub mod make;
 pub mod recipe;
+pub mod release;
 pub mod scripts;
 pub mod stage;
 
