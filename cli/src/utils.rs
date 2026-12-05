@@ -10,10 +10,8 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use tgzx_fs::erofs::builder::ErofsBuilder;
 use tgzx_fs::erofs::ErofsImage;
-use tgzx_fs::ext4::creator::Ext4Creator;
 use tgzx_fs::ext4::Ext4Image;
 use tgzx_fs::lp::{LpGroup, LpMakeArgs, LpPartition};
-use tgzx_fs::backing::{ensure_free_space, PendingOutput};
 use tgzx_fs::sparse::RawView;
 use tgzx_fs::{FileNode, FileSource};
 
@@ -58,6 +56,21 @@ pub enum UtilsCommand {
     },
     /// Write a file of a filesystem image to stdout
     Cat { image: PathBuf, path: String },
+    /// Unpack a raw ext4 or EROFS image into a new workspace directory (files + meta.db)
+    Unpack { image: PathBuf, dir: PathBuf },
+    /// Build an ext4 or EROFS image from a workspace directory
+    Repack {
+        dir: PathBuf,
+        output: PathBuf,
+        #[arg(long, value_enum)]
+        to: FsKind,
+        /// ext4 output size in bytes (default: content + 10 %, rounded up to 1 MiB)
+        #[arg(long)]
+        size: Option<u64>,
+        /// EROFS output without compression
+        #[arg(long)]
+        no_compress: bool,
+    },
 }
 
 #[derive(Args)]
@@ -109,6 +122,25 @@ pub fn run(cmd: UtilsCommand, json_out: bool) -> Result<()> {
         }
         UtilsCommand::Ls { image, path, recursive } => ls(&image, path.as_deref().unwrap_or(""), recursive, json_out),
         UtilsCommand::Cat { image, path } => cat(&image, &path),
+        UtilsCommand::Unpack { image, dir } => {
+            let mut ws = tgzx_workspace::Workspace::create(&dir)?;
+            let label = image.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let st = tgzx_workspace::extract_image(&image, &mut ws, &label)?;
+            if !json_out {
+                println!("{}: {} files, {} dirs, {} links, {} bytes", dir.display(), st.files, st.dirs, st.links, st.bytes);
+            }
+            done(json_out, json!({ "dir": dir, "files": st.files, "dirs": st.dirs, "links": st.links, "special": st.special, "bytes": st.bytes }))
+        }
+        UtilsCommand::Repack { dir, output, to, size, no_compress } => {
+            let ws = tgzx_workspace::Workspace::open(&dir)?;
+            match to {
+                FsKind::Ext4 => {
+                    tgzx_workspace::build_ext4(&ws, &output, size).context("building the ext4 image (pass a larger --size?)")?;
+                }
+                FsKind::Erofs => tgzx_workspace::build_erofs(&ws, &output, !no_compress)?,
+            }
+            done(json_out, json!({ "output": output }))
+        }
     }
 }
 
@@ -476,43 +508,6 @@ fn cat(image: &Path, path: &str) -> Result<()> {
     Ok(())
 }
 
-/// ext4 size for `tree`: block-rounded content + directories + inode tables, + 10 %,
-/// rounded up to 1 MiB.
-fn ext4_size_for(tree: &FileNode) -> u64 {
-    fn walk(n: &FileNode, acc: &mut (u64, u64)) {
-        acc.1 += 1;
-        match n.mode & 0o170000 {
-            0o100000 => acc.0 += n.size.div_ceil(4096) * 4096,
-            0o040000 => {
-                let names: u64 = n.children.iter().map(|c| 8 + c.name.len() as u64 + 4).sum();
-                acc.0 += (names + 24).div_ceil(4096).max(1) * 4096;
-            }
-            0o120000 if n.symlink_target.as_deref().map_or(0, str::len) >= 60 => acc.0 += 4096,
-            _ => {}
-        }
-        for c in &n.children {
-            walk(c, acc);
-        }
-    }
-    let mut acc = (0u64, 0u64);
-    walk(tree, &mut acc);
-    let (data, nodes) = acc;
-    let inodes = (nodes + 10) * 12 / 10 * 256;
-    let raw = data + inodes + (data / (128 << 20) + 1) * 3 * 4096 + (4 << 20);
-    (raw + raw / 10).div_ceil(1 << 20) * (1 << 20)
-}
-
-fn count_nodes(n: &FileNode) -> u64 {
-    1 + n.children.iter().map(count_nodes).sum::<u64>()
-}
-
-/// Bytes the ext4 image will allocate: file data in 4 KiB blocks, one block per node
-/// for directories, symlinks and xattrs, plus 64 MiB for metadata.
-fn ext4_data_bytes(node: &FileNode) -> u64 {
-    let own = if node.mode & 0o170000 == 0o100000 { node.size.div_ceil(4096) * 4096 } else { 0 } + 4096;
-    own + node.children.iter().map(ext4_data_bytes).sum::<u64>() + if node.depth == 0 { 64 << 20 } else { 0 }
-}
-
 fn convert(input: &Path, output: &Path, to: FsKind, size: Option<u64>, compress: bool, json_out: bool) -> Result<()> {
     let fs = Fs::open(input)?;
     let tree = fs.tree()?;
@@ -523,19 +518,8 @@ fn convert(input: &Path, output: &Path, to: FsKind, size: Option<u64>, compress:
             b.build(&tree, fs.source(), output)?;
         }
         FsKind::Ext4 => {
-            let size = size.unwrap_or_else(|| ext4_size_for(&tree));
-            let files = u32::try_from(count_nodes(&tree)).context("too many files")?;
-            // The image is written through a mapping, where a full disk would kill the
-            // process: check the space for the data first, and build under a temporary
-            // name so the output path only ever holds a finished image.
-            let pending = PendingOutput::new(output)?;
-            let dir = pending.path().parent().map(Path::to_path_buf).unwrap_or_default();
-            ensure_free_space(&dir, ext4_data_bytes(&tree))?;
-            let mut c = Ext4Creator::create_in_file(pending.path(), size, files)?;
-            c.copy_tree_from(&tree, 2, fs.source())
-                .and_then(|_| c.finish_file())
-                .with_context(|| format!("ext4 image of {size} bytes; pass a larger --size?"))?;
-            pending.commit(output)?;
+            tgzx_fs::ext4::build::build_image(&tree, fs.source(), output, size)
+                .context("building the ext4 image (pass a larger --size?)")?;
         }
     }
     done(json_out, json!({ "output": output }))

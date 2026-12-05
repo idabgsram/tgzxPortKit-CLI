@@ -4,8 +4,11 @@
 //! capabilities), symlinks and device nodes. Symlinks and special files exist
 //! only in `meta.db`, so a workspace works on any host without root.
 
+mod build;
 mod db;
 mod extract;
+
+pub use build::{build_erofs, build_ext4};
 
 pub use extract::{extract_image, extract_image_checked, extract_tree, host_is_case_insensitive, host_name_problems, ExtractStats};
 

@@ -178,3 +178,94 @@ fn sparse_image_is_refused() {
     let e = extract_image(&sp, &mut ws, "x").err().expect("error").to_string();
     assert!(e.contains("sparse"), "{e}");
 }
+
+// ── Task 3: build back ───────────────────────────────────────────────────────
+
+use sha2::{Digest, Sha256};
+use tgzx_workspace::{build_erofs, build_ext4};
+
+/// Same paths, kinds, modes, owners, targets, xattrs and contents.
+fn assert_same_images(a: (&FileNode, &dyn FileSource), b: (&FileNode, &dyn FileSource)) {
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    walk(a.0, "", &mut x);
+    walk(b.0, "", &mut y);
+    let ym: HashMap<&str, &FileNode> = y.iter().map(|(p, n)| (p.as_str(), *n)).collect();
+    assert_eq!(x.len(), y.len(), "entry count");
+    for (p, n) in &x {
+        let m = ym.get(p.as_str()).unwrap_or_else(|| panic!("{p} missing"));
+        assert_eq!((n.mode, n.uid, n.gid, &n.symlink_target), (m.mode, m.uid, m.gid, &m.symlink_target), "{p}");
+        assert_eq!(a.1.xattrs(n.id).unwrap(), b.1.xattrs(m.id).unwrap(), "{p} xattrs");
+        if n.mode & 0o170000 == 0o100000 {
+            let (mut u, mut v) = (Vec::new(), Vec::new());
+            a.1.read_to(n.id, &mut u).unwrap();
+            b.1.read_to(m.id, &mut v).unwrap();
+            assert!(u == v, "{p} content");
+        }
+    }
+    assert_eq!(a.1.xattrs(a.0.id).unwrap(), b.1.xattrs(b.0.id).unwrap(), "root xattrs");
+}
+
+#[test]
+fn roundtrip_ext4_and_erofs_identical_metadata() {
+    let t = tempfile::tempdir().unwrap();
+    let img = t.path().join("a.ext4");
+    fixture_ext4(&img);
+    let mut ws = Workspace::create(&t.path().join("ws")).unwrap();
+    extract_image(&img, &mut ws, "a").unwrap();
+    let src = Ext4Image::open(&img).unwrap();
+    let st = src.build_tree().unwrap();
+
+    let (e, r) = (t.path().join("b.ext4"), t.path().join("b.erofs"));
+    build_ext4(&ws, &e, None).unwrap();
+    build_erofs(&ws, &r, true).unwrap();
+    let be = Ext4Image::open(&e).unwrap();
+    assert_same_images((&st, &src), (&be.build_tree().unwrap(), &be));
+    let br = ErofsImage::open(&r).unwrap();
+    assert_same_images((&st, &src), (&br.build_tree().unwrap(), &br));
+}
+
+struct Gen(u64, u64);
+impl std::io::Read for Gen {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = (self.1 - self.0).min(buf.len() as u64) as usize;
+        for (k, b) in buf[..n].iter_mut().enumerate() {
+            *b = ((self.0 + k as u64) * 31 % 253) as u8;
+        }
+        self.0 += n as u64;
+        Ok(n)
+    }
+}
+
+#[test]
+fn big_file_streams_through_workspace() {
+    const N: u64 = 200 << 20;
+    let t = tempfile::tempdir().unwrap();
+    let img = t.path().join("a.ext4");
+    let mut c = Ext4Creator::create_in_file(&img, 512 << 20, 10).unwrap();
+    c.add_file_from_reader(ROOT, "big", N, &mut Gen(0, N), 0o644, 0, 0, 0, Some(CTX)).unwrap();
+    c.finish_file().unwrap();
+    let mut ws = Workspace::create(&t.path().join("ws")).unwrap();
+    extract_image(&img, &mut ws, "a").unwrap();
+    let mut want = Sha256::new();
+    std::io::copy(&mut Gen(0, N), &mut want).unwrap();
+    let want = want.finalize();
+    let out = t.path().join("b.erofs");
+    build_erofs(&ws, &out, true).unwrap();
+    let r = ErofsImage::open(&out).unwrap();
+    let tree = r.build_tree().unwrap();
+    let big = tree.children.iter().find(|c| c.name == "big").unwrap();
+    let mut h = HashW(Sha256::new());
+    assert_eq!(r.read_file_to(big.id, &mut h).unwrap(), N);
+    assert_eq!(h.0.finalize(), want);
+}
+
+struct HashW(Sha256);
+impl std::io::Write for HashW {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.update(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}

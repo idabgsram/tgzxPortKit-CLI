@@ -179,3 +179,32 @@ fn convert_ext4_default_size() {
     assert_eq!(run_ok(&["utils", "cat", back.to_str().unwrap(), "etc/a.txt"]), b"hello\n");
     assert!(run_ok(&["utils", "cat", back.to_str().unwrap(), "bin/big"]) == pattern(3 << 20, 1));
 }
+
+#[test]
+fn unpack_repack_roundtrip() {
+    let t = tempfile::tempdir().unwrap();
+    let a = t.path().join("a.ext4");
+    ext4(&a, 16 * MIB, 300_000);
+    let ws = t.path().join("ws");
+    let (a_s, ws_s) = (a.to_str().unwrap(), ws.to_str().unwrap());
+    let st = json(&["--json", "utils", "unpack", a_s, ws_s]);
+    assert_eq!(st["files"], 2);
+    assert_eq!(st["links"], 1);
+    for to in ["erofs", "ext4"] {
+        let b = t.path().join(format!("b.{to}"));
+        let b_s = b.to_str().unwrap();
+        json(&["--json", "utils", "repack", ws_s, b_s, "--to", to]);
+        assert_eq!(listing(a_s), listing(b_s), "{to}");
+    }
+}
+
+/// `ls -R --json` without directory sizes (those depend on the filesystem type).
+fn listing(img: &str) -> serde_json::Value {
+    let mut v = json(&["--json", "utils", "ls", "-R", img]);
+    for e in v.as_array_mut().unwrap() {
+        if e["mode"].as_u64().unwrap() & 0o170000 == 0o040000 {
+            e.as_object_mut().unwrap().remove("size");
+        }
+    }
+    v
+}

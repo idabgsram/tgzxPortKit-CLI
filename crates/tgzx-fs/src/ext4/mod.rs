@@ -7,6 +7,7 @@ pub mod dir;
 pub mod xattr;
 pub mod writer;
 pub mod creator;
+pub mod build;
 
 use std::path::Path;
 use std::fs::{File, OpenOptions};

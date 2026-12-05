@@ -13,6 +13,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
 tgzx-fs = { path = "../crates/tgzx-fs" }
+tgzx-workspace = { path = "../crates/tgzx-workspace" }
 
 [dev-dependencies]
 tempfile = "3"
