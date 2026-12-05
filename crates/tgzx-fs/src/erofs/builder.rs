@@ -283,8 +283,8 @@ impl ErofsBuilder {
                 let total_blocks: u32 = pcls.iter().map(|p| p.blocks()).sum();
                 write_extended_inode(
                     &mut meta, inode_off, EROFS_INODE_COMPRESSED_FULL, &info.mode_file_type,
-                    info.mode, info.size, total_blocks, info.uid, info.gid, self.timestamp,
-                    info.nlink, &info.xattr_ibody,
+                    info.mode, info.size, total_blocks, info.uid, info.gid, info.mtime,
+                    info.mtime_nsec, info.nlink, &info.xattr_ibody,
                 );
                 let hdr = (inode_off + 64 + info.xattr_ibody.len() + 7) & !7;
                 // z_erofs_map_header: fragmentoff(4)=0, advise, algorithmtype=LZ4, clusterbits=0
@@ -302,7 +302,7 @@ impl ErofsBuilder {
                 let blkaddr = if data_size == 0 { 0 } else { info.blkaddr };
                 write_extended_inode(
                     &mut meta, inode_off, layout, &info.mode_file_type, info.mode,
-                    data_size as u64, blkaddr, info.uid, info.gid, self.timestamp, info.nlink,
+                    data_size as u64, blkaddr, info.uid, info.gid, info.mtime, info.mtime_nsec, info.nlink,
                     &info.xattr_ibody,
                 );
                 if info.use_inline && data_size % bs > 0 {
@@ -381,6 +381,8 @@ impl ErofsBuilder {
             mode: node.mode,
             mode_file_type: ft,
             uid: node.uid,
+            mtime: u64::from(node.mtime),
+            mtime_nsec: node.mtime_nsec,
             gid: node.gid,
             nlink: match (node.nlink, is_dir) {
                 (0, true) => 2,
@@ -731,6 +733,8 @@ struct NodeInfo {
     mode_file_type: u16,
     uid: u32,
     gid: u32,
+    mtime: u64,
+    mtime_nsec: u32,
     nlink: u32,
     is_dir: bool,
     dirent_file_type: u8,
@@ -974,6 +978,7 @@ fn write_extended_inode(
     uid: u32,
     gid: u32,
     mtime: u64,
+    mtime_nsec: u32,
     nlink: u32,
     xattr_ibody: &[u8],
 ) {
@@ -992,7 +997,7 @@ fn write_extended_inode(
     raw[24..28].copy_from_slice(&uid.to_le_bytes());
     raw[28..32].copy_from_slice(&gid.to_le_bytes());
     raw[32..40].copy_from_slice(&mtime.to_le_bytes());
-    raw[40..44].copy_from_slice(&0u32.to_le_bytes()); // mtime_nsec
+    raw[40..44].copy_from_slice(&mtime_nsec.to_le_bytes());
     raw[44..48].copy_from_slice(&nlink.to_le_bytes());
     // raw[48..64] reserved — already zero
 

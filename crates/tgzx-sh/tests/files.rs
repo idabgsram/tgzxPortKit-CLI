@@ -43,7 +43,7 @@ fn tree(t: &T, i: usize) -> String {
 fn ent(path: &str, kind: Kind, mode: u16, uid: u32, gid: u32, ctx: &[u8]) -> Entry {
     let mut xattrs = BTreeMap::new();
     xattrs.insert("security.selinux".to_string(), ctx.to_vec());
-    Entry { path: path.into(), kind, mode, uid, gid, mtime: 1_234, target: None, rdev: 0, xattrs, source: None }
+    Entry { path: path.into(), kind, mode, uid, gid, mtime: 1_234, mtime_nsec: 5, target: None, rdev: 0, xattrs, source: None }
 }
 
 /// Adds an entry plus its host object (dir, file with content, or placeholder).
@@ -385,3 +385,16 @@ fn setfattr_and_getfattr() {
 
 #[allow(dead_code)]
 fn unused(_: &Path) {}
+
+#[test]
+fn cp_p_keeps_mtime_nsec_and_touch_resets_it() {
+    let t = setup(1);
+    add(&t, 0, ent("a", Kind::File, 0o644, 0, 0, SYS), b"x");
+    let r = run(&t, "cp -p $1/a $1/b\ntouch $1/a\n");
+    assert!(r.error.is_none() && r.warnings.is_empty(), "{r:?}");
+    let w = open(&t, 0);
+    let (a, b) = (w.get("a").unwrap().unwrap(), w.get("b").unwrap().unwrap());
+    assert_eq!((b.mtime, b.mtime_nsec), (1_234, 5));
+    assert_eq!(a.mtime_nsec, 0);
+    assert_ne!(a.mtime, 1_234);
+}

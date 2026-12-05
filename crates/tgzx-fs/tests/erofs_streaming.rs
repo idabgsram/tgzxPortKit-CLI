@@ -49,7 +49,7 @@ fn build_flat(ext4: &Path, out: &Path) {
     ErofsBuilder::new().build_from_ext4(&src, out).unwrap();
 }
 
-/// Run once on the original builder to record the oracle hashes below.
+/// Records the oracle hashes below (re-recorded when EROFS started keeping per-file mtimes).
 #[test]
 #[ignore]
 fn print_oracle_hashes() {
@@ -64,9 +64,9 @@ fn print_oracle_hashes() {
 }
 
 const ORACLE: [&str; 3] = [
-    "368ddb4f1bcddd1f5f8ba23d8389902c2c89dc931877667130c5aa5e1c1548a1",
-    "7569ef9be705b1059b14283830b19e0e21b87b0dbbeaea1beb956c663fc8e81c",
-    "f958dc8ab4428254281826355b29d62bc2b5503412ac27f68c29d814177ec6a8",
+    "1ead885931e22b9fc29346a46de3912804e9809ad954a6e4ca5ce51a3f9e23ef",
+    "ed2de85eb7970433341a42b6618355f65e8a46071f51a1732a553341a6886c67",
+    "5bb1cb1aad9e392e3245fc5198bc85b6b5c43ceb9f3d8bc0060a17b15e6141c9",
 ];
 const TREES: [fn(&Path); 3] = [tree1, tree2, tree3];
 
@@ -105,6 +105,7 @@ fn assert_same_content(ext4: &Path, erofs: &Path) {
     for (p, s) in files {
         let e = find(&et, &p).unwrap_or_else(|| panic!("{p} missing in erofs"));
         assert_eq!((e.mode, e.uid, e.gid), (s.mode, s.uid, s.gid), "{p} attrs");
+        assert_eq!((e.mtime, e.mtime_nsec), (s.mtime, s.mtime_nsec), "{p} mtime");
         assert_eq!(e.selinux, s.selinux, "{p} label");
         if s.mode & 0o170000 == 0o120000 {
             assert_eq!(e.symlink_target, s.symlink_target, "{p} target");

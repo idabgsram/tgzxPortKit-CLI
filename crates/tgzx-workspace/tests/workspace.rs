@@ -11,6 +11,7 @@ fn entry(path: &str, kind: Kind) -> Entry {
         uid: 0,
         gid: 0,
         mtime: 0,
+        mtime_nsec: 0,
         target: None,
         rdev: 0,
         xattrs: BTreeMap::new(),

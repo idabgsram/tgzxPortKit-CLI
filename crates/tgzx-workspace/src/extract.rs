@@ -178,6 +178,7 @@ fn entry_for(n: &FileNode, path: String, src: &dyn FileSource, label: &str) -> W
         uid: n.uid,
         gid: n.gid,
         mtime: n.mtime,
+        mtime_nsec: n.mtime_nsec,
         target: if kind == Kind::Symlink { n.symlink_target.clone() } else { None },
         rdev: 0,
         xattrs,

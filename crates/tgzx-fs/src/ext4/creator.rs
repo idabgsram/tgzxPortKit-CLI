@@ -1100,6 +1100,16 @@ impl Ext4Creator {
         Ok(())
     }
 
+    /// Sets the sub-second part of an inode's mtime (i_mtime_extra, epoch bits 0).
+    pub fn set_mtime_nsec(&mut self, ino: u32, nsec: u32) -> FsResult<()> {
+        let off = self.inode_offset(ino)?;
+        if le_u16(&self.data, off + 0x80) < 12 {
+            return Ok(());
+        }
+        write_u32(&mut self.data, off + 0x88, nsec.min(999_999_999) << 2);
+        Ok(())
+    }
+
     fn set_inode_mtime(&mut self, ino: u32, mtime: u32) -> FsResult<()> {
         let off = self.inode_offset(ino)?;
         write_u32(&mut self.data, off + 0x10, mtime);
@@ -1385,6 +1395,7 @@ impl Ext4Creator {
         self.set_inode_uid(parent_ino, node.uid)?;
         self.set_inode_gid(parent_ino, node.gid)?;
         self.set_inode_mtime(parent_ino, node.mtime)?;
+        self.set_mtime_nsec(parent_ino, node.mtime_nsec)?;
         if let Some(ctx) = &node.selinux {
             self.set_selinux_inline(parent_ino, ctx)?;
         }
@@ -1407,6 +1418,7 @@ impl Ext4Creator {
                     )?;
                     self.copy_tree_inner(child, dir_ino, source)?;
                     self.copy_extra_xattrs(child.id, dir_ino, source)?;
+                    self.set_mtime_nsec(dir_ino, child.mtime_nsec)?;
                 }
                 S_IFLNK => {
                     let target = child
@@ -1424,6 +1436,7 @@ impl Ext4Creator {
                         selinux,
                     )?;
                     self.copy_extra_xattrs(child.id, ino, source)?;
+                    self.set_mtime_nsec(ino, child.mtime_nsec)?;
                 }
                 S_IFREG => {
                     let ino = self.add_file_sink(
@@ -1438,6 +1451,7 @@ impl Ext4Creator {
                         selinux,
                     )?;
                     self.copy_extra_xattrs(child.id, ino, source)?;
+                    self.set_mtime_nsec(ino, child.mtime_nsec)?;
                 }
                 S_IFBLK | S_IFCHR | S_IFIFO | S_IFSOCK => {
                     let ino = self.add_special(
@@ -1451,6 +1465,7 @@ impl Ext4Creator {
                         selinux,
                     )?;
                     self.copy_extra_xattrs(child.id, ino, source)?;
+                    self.set_mtime_nsec(ino, child.mtime_nsec)?;
                 }
                 _ => {
                     // Unknown file type, skip

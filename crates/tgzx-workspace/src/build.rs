@@ -30,14 +30,14 @@ impl Workspace {
             let id: i64 = r.get(0)?;
             let path: String = r.get(1)?;
             let kind = Kind::from_i64(r.get(2)?);
-            Ok((id, path, kind, r.get::<_, u16>(3)?, r.get::<_, u32>(4)?, r.get::<_, u32>(5)?, r.get::<_, u32>(6)?, r.get::<_, Option<String>>(7)?))
+            Ok((id, path, kind, r.get::<_, u16>(3)?, r.get::<_, u32>(4)?, r.get::<_, u32>(5)?, r.get::<_, u32>(6)?, r.get::<_, Option<String>>(7)?, r.get::<_, u32>(10)?))
         })?;
         // Nodes in path order: a parent always sorts before its children.
         let mut nodes: Vec<FileNode> = Vec::new();
         let mut parent_of: Vec<Option<usize>> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
         for r in rows {
-            let (id, path, kind, mode, uid, gid, mtime, target) = r?;
+            let (id, path, kind, mode, uid, gid, mtime, target, mtime_nsec) = r?;
             let size = match kind {
                 Kind::File => std::fs::metadata(self.host_path(&path)?)?.len(),
                 Kind::Symlink => target.as_deref().map_or(0, |t| t.len() as u64),
@@ -66,7 +66,7 @@ impl Workspace {
                 uid,
                 gid,
                 mtime,
-                mtime_nsec: 0,
+                mtime_nsec,
                 nlink: 1,
                 selinux,
                 symlink_target: target,

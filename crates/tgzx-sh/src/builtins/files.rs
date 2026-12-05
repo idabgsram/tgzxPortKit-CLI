@@ -747,6 +747,7 @@ fn touch(op: &mut Op, args: &[String]) -> R<()> {
                     match op.entry_at(i, rel)? {
                         Some(mut e) => {
                             e.mtime = now();
+                            e.mtime_nsec = 0;
                             op.put(i, &e)
                         }
                         None if nocreate => Ok(()),

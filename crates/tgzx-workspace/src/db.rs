@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::{Entry, Kind, WsResult};
 
-pub(crate) const SCHEMA_VERSION: i32 = 1;
+pub(crate) const SCHEMA_VERSION: i32 = 2;
 
 pub(crate) fn init(c: &Connection) -> WsResult<()> {
     c.execute_batch(
@@ -13,7 +13,8 @@ pub(crate) fn init(c: &Connection) -> WsResult<()> {
          CREATE TABLE IF NOT EXISTS entries(
              path TEXT PRIMARY KEY, kind INTEGER NOT NULL, mode INTEGER NOT NULL,
              uid INTEGER NOT NULL, gid INTEGER NOT NULL, mtime INTEGER NOT NULL,
-             target TEXT, rdev INTEGER NOT NULL, source TEXT);
+             target TEXT, rdev INTEGER NOT NULL, source TEXT,
+             mtime_nsec INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE IF NOT EXISTS xattrs(
              path TEXT NOT NULL, name TEXT NOT NULL, value BLOB NOT NULL,
              PRIMARY KEY(path, name));",
@@ -23,7 +24,13 @@ pub(crate) fn init(c: &Connection) -> WsResult<()> {
 }
 
 pub(crate) fn check_version(c: &Connection) -> WsResult<()> {
-    let v: i32 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let mut v: i32 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if v == 1 {
+        // v2 adds the sub-second part of mtime.
+        c.execute_batch("ALTER TABLE entries ADD COLUMN mtime_nsec INTEGER NOT NULL DEFAULT 0;")?;
+        c.pragma_update(None, "user_version", 2)?;
+        v = 2;
+    }
     if v != SCHEMA_VERSION {
         return Err(crate::WsError::BadPath(format!("meta.db schema version {v}, expected {SCHEMA_VERSION}")));
     }
@@ -49,9 +56,9 @@ pub(crate) fn below(path: &str) -> String {
 
 pub(crate) fn put(c: &Connection, e: &Entry) -> WsResult<()> {
     c.execute(
-        "INSERT OR REPLACE INTO entries(path, kind, mode, uid, gid, mtime, target, rdev, source)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![e.path, e.kind as i64, e.mode, e.uid, e.gid, e.mtime, e.target, e.rdev as i64, e.source],
+        "INSERT OR REPLACE INTO entries(path, kind, mode, uid, gid, mtime, target, rdev, source, mtime_nsec)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![e.path, e.kind as i64, e.mode, e.uid, e.gid, e.mtime, e.target, e.rdev as i64, e.source, e.mtime_nsec],
     )?;
     c.execute("DELETE FROM xattrs WHERE path = ?1", params![e.path])?;
     let mut st = c.prepare_cached("INSERT INTO xattrs(path, name, value) VALUES (?1, ?2, ?3)")?;
@@ -73,10 +80,11 @@ pub(crate) fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         rdev: r.get::<_, i64>(7)? as u64,
         xattrs: BTreeMap::new(),
         source: r.get(8)?,
+        mtime_nsec: r.get(9)?,
     })
 }
 
-pub(crate) const COLS: &str = "path, kind, mode, uid, gid, mtime, target, rdev, source";
+pub(crate) const COLS: &str = "path, kind, mode, uid, gid, mtime, target, rdev, source, mtime_nsec";
 
 pub(crate) fn xattrs(c: &Connection, path: &str) -> WsResult<BTreeMap<String, Vec<u8>>> {
     let mut st = c.prepare_cached("SELECT name, value FROM xattrs WHERE path = ?1")?;

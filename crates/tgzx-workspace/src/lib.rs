@@ -59,6 +59,8 @@ pub struct Entry {
     pub uid: u32,
     pub gid: u32,
     pub mtime: u32,
+    /// Sub-second part of mtime.
+    pub mtime_nsec: u32,
     /// Symlink target.
     pub target: Option<String>,
     pub rdev: u64,
@@ -154,6 +156,7 @@ impl Workspace {
             uid: 0,
             gid: 0,
             mtime: 0,
+            mtime_nsec: 0,
             target: None,
             rdev: 0,
             xattrs: BTreeMap::new(),
@@ -386,6 +389,7 @@ impl Workspace {
             uid: 0,
             gid: 0,
             mtime: now(),
+            mtime_nsec: 0,
             target: None,
             rdev: 0,
             xattrs,
