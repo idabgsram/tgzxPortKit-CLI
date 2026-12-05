@@ -1,0 +1,8 @@
+target/
+work/
+out/
+*.img
+*.bin
+/resources/
+.superpowers/
+/docs/superpowers/
