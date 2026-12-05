@@ -5,7 +5,7 @@
 #   scripts/mem_check.sh SUPER_IMG WORKDIR
 #
 # Linux only; needs systemd-run (user scope), /usr/bin/time and jq.
-# WORKDIR needs about 3x the size of the super image free.
+# WORKDIR needs about 4x the size of the super image free.
 set -eu
 
 [ $# -eq 2 ] || { echo "usage: $0 SUPER_IMG WORKDIR" >&2; exit 2; }
@@ -57,6 +57,12 @@ else
     step "convert erofs->ext4" "$TGZX" utils convert "$WORK/system.erofs.img" "$WORK/system.ext4.img" --to ext4
     NEWSYS=$WORK/system.ext4.img
 fi
+
+# Workspace round trip of the original system image: unpack to tree/ + meta.db,
+# then repack to EROFS.
+rm -rf "$WORK/ws"
+step "unpack (workspace)" "$TGZX" utils unpack "$WORK/parts/$SYS.img" "$WORK/ws"
+step "repack ws->erofs" "$TGZX" utils repack "$WORK/ws" "$WORK/system.ws.erofs.img" --to erofs
 
 # Rebuild a sparse super with the converted system image: same device size, slots,
 # metadata size and groups; partitions sized to their (new) images, rounded to 1 MiB.
