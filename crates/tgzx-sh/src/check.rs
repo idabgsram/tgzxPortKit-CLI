@@ -52,11 +52,22 @@ pub fn check_scripts(paths: &[PathBuf]) -> CheckReport {
     rep
 }
 
+/// Dirs named after a partition hold files copied into the image (device-side
+/// scripts), not recipes run on the host.
+fn is_partition_dir(name: &str) -> bool {
+    const NAMES: [&str; 13] = [
+        "system", "vendor", "product", "odm", "system_ext", "oem", "cust", "mi_ext", "prism", "optics",
+        "system_dlkm", "vendor_dlkm", "odm_dlkm",
+    ];
+    NAMES.contains(&name) || name.starts_with("my_")
+}
+
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
         match e.file_type() {
+            Ok(t) if t.is_dir() && is_partition_dir(&e.file_name().to_string_lossy()) => {}
             Ok(t) if t.is_dir() => walk(&p, out),
             Ok(t) if t.is_file() && p.extension().is_some_and(|x| x == "sh") => out.push(p),
             _ => {}

@@ -56,3 +56,19 @@ fn sourced_functions_count_as_defined() {
     let keys: Vec<&String> = r.unsupported.keys().collect();
     assert_eq!(keys, ["otherfn"]);
 }
+
+#[test]
+fn device_payload_dirs_are_skipped() {
+    let t = tempfile::tempdir().unwrap();
+    write(&t.path().join("dev/system.sh"), "echo ok\n");
+    write(&t.path().join("dev/system/bin/tune.sh"), "getprop x\n");
+    write(&t.path().join("dev/vendor/oplus_display.sh"), "setprop a b\n");
+    write(&t.path().join("dev/my_product/x.sh"), "setprop a b\n");
+    write(&t.path().join("dev/odm_dlkm/x.sh"), "setprop a b\n");
+    let r = check_scripts(&[t.path().to_path_buf()]);
+    assert_eq!(r.files, 1);
+    assert!(r.unsupported.is_empty(), "{:?}", r.unsupported);
+    // An explicitly named payload script is still checked.
+    let r = check_scripts(&[t.path().join("dev/vendor/oplus_display.sh")]);
+    assert_eq!(r.unsupported.keys().collect::<Vec<_>>(), ["setprop"]);
+}

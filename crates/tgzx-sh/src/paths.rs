@@ -62,6 +62,19 @@ impl Roots {
                 return Ok(Resolved::Ws { ws_index: i, rel: rel.join("/") });
             }
         }
+        // A workspace dir's other children (tool output such as `$dir/../apktool`) are
+        // scratch space; the dir itself and its meta.db stay out of reach.
+        for t in &self.trees {
+            let Some(ws) = t.parent() else { continue };
+            if let Ok(rest) = full.strip_prefix(ws) {
+                let first = rest.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned());
+                return match first {
+                    None => Err(format!("{p}: is a workspace dir")),
+                    Some(f) if f.starts_with("meta.db") => Err(format!("{p}: workspace metadata")),
+                    Some(_) => Ok(Resolved::Scratch(full)),
+                };
+            }
+        }
         if full.starts_with(&self.scratch) {
             return Ok(Resolved::Scratch(full));
         }

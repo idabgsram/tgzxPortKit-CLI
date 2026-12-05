@@ -9,8 +9,14 @@ brush-core = "0.6"
 brush-builtins = "0.3"
 brush-parser = "0.5"
 tgzx-workspace = { path = "../tgzx-workspace" }
+regex = "1"
+fancy-regex = "0.14"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+lzma-rust2 = "0.16"
 tokio = { version = "1", features = ["rt"] }
 thiserror = "2"
 
 [dev-dependencies]
 tempfile = "3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+lzma-rust2 = "0.16"

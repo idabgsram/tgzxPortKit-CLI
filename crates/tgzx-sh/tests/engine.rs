@@ -103,10 +103,10 @@ fn unknown_command_on_later_line_reports_that_line() {
 fn host_programs_are_not_run() {
     let e = env();
     let s = e.root.join("s.sh");
-    write(&s, "ls / > $1/ls\necho after > $1/after\n");
+    write(&s, "uname -a > $1/ls\necho after > $1/after\n");
     let r = run(&e, &s, vec![]);
     let err = r.error.expect("error");
-    assert_eq!(err.command, "ls");
+    assert_eq!(err.command, "uname");
     assert_eq!(r.exit_code, 1);
     assert_eq!(fs::read(e.out.join("ls")).unwrap_or_default(), b"");
     assert!(!e.out.join("after").exists());

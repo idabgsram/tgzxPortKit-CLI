@@ -16,25 +16,34 @@ macro_rules! raw_builtin {
         pub(crate) struct $ty {
             args: Vec<String>,
         }
-        impl builtins::ParseArgs for $ty {
+        impl brush_core::builtins::ParseArgs for $ty {
             fn content(
                 name: &str,
-                content_type: builtins::ContentType,
-                _options: &builtins::ContentOptions,
+                content_type: brush_core::builtins::ContentType,
+                _options: &brush_core::builtins::ContentOptions,
             ) -> Result<String, brush_core::Error> {
                 Ok(match content_type {
-                    builtins::ContentType::ShortUsage => format!("{name}: {name} [args...]\n"),
+                    brush_core::builtins::ContentType::ShortUsage => format!("{name}: {name} [args...]\n"),
                     _ => format!("{name} - {}\n", $desc),
                 })
             }
-            fn parse(inv: builtins::Invocation<'_>) -> Result<Self, builtins::UsageError> {
+            fn parse(inv: brush_core::builtins::Invocation<'_>) -> Result<Self, brush_core::builtins::UsageError> {
                 Ok(Self { args: inv.into_args().into_iter().map(String::from).collect() })
             }
         }
     };
 }
 
+#[macro_use]
+mod io;
+mod archive;
 mod files;
+mod grep;
+mod re;
+mod sed;
+mod text;
+
+io_builtin!(Sed, "stream editor", sed::sed);
 
 /// The builtin table: brush's bash set plus ours (ours win on name clashes).
 pub(crate) fn table() -> HashMap<String, Registration<Ext>> {
@@ -44,6 +53,9 @@ pub(crate) fn table() -> HashMap<String, Registration<Ext>> {
     m.insert("cat".into(), Registration::of::<Cat>());
     m.insert("dirname".into(), Registration::of::<Dirname>());
     files::register(&mut m);
+    text::register(&mut m);
+    archive::register(&mut m);
+    m.insert("sed".into(), Registration::of::<Sed>());
     m.insert("basename".into(), Registration::of::<Basename>());
     m
 }
