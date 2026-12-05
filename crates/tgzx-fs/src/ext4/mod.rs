@@ -291,10 +291,10 @@ impl Ext4Image {
         self.data.as_slice().len() as u64
     }
 
-    /// Execute a structural modification using `Ext4Creator` on the underlying data.
+    /// Execute a structural modification using `Ext4Creator` on the underlying file.
     ///
-    /// Copies the mmap data to a Vec, creates an Ext4Creator, runs `f`, then
-    /// copies modified data back to the mmap and re-parses superblock/groups.
+    /// The creator maps the same file (shared mapping), so changes land in place without
+    /// copying the image to memory. If `f` fails, changes it already made stay in the file.
     pub fn with_creator<F, R>(&mut self, f: F) -> FsResult<R>
     where
         F: FnOnce(&mut creator::Ext4Creator) -> FsResult<R>,
@@ -302,27 +302,19 @@ impl Ext4Image {
         if !self.is_writable() {
             return Err(FsError::InvalidFormat("Image is read-only".into()));
         }
+        if let ImageData::ReadWrite(m) = &self.data {
+            m.flush().map_err(FsError::Io)?;
+        }
 
-        // Copy mmap data to owned Vec
-        let data_vec = self.data.as_slice().to_vec();
-        let mut cr = creator::Ext4Creator::from_existing_data(data_vec)?;
-
-        // Perform the operation
-        let result = f(&mut cr)?;
-
-        // Finalize counts
-        cr.finalize();
-
-        // Copy modified data back to mmap
-        let modified = cr.finish();
-        let dest = self.data.as_mut_slice()?;
-        dest.copy_from_slice(&modified);
+        let mut cr = creator::Ext4Creator::open_file(&self.path)?;
+        let result = f(&mut cr);
+        cr.finish_file()?;
 
         // Re-parse superblock and groups to reflect changes
         self.superblock = Superblock::parse(self.data.as_slice())?;
         self.groups = read_group_descs(self.data.as_slice(), &self.superblock)?;
 
-        Ok(result)
+        result
     }
 
     /// Get the SELinux context of an inode (convenience for inheritance).
@@ -347,35 +339,26 @@ impl Ext4Image {
             return Ok(()); // nothing to do
         }
 
-        // Read current data, extend, create new creator, finalize, write back
-        let mut data_vec = self.data.as_slice().to_vec();
         let block_size = self.superblock.block_size as u64;
         let new_blocks = new_size / block_size;
 
-        // Extend data
-        data_vec.resize(new_size as usize, 0);
-
-        // Update superblock s_blocks_count at offset 1024+4 (4 bytes LE)
-        let sb_off = 1024usize;
-        data_vec[sb_off + 4..sb_off + 8].copy_from_slice(&(new_blocks as u32).to_le_bytes());
-
-        // For simplicity, use Ext4Creator to properly handle the resize
-        // by re-creating from the extended data
-        let mut cr = creator::Ext4Creator::from_existing_data(data_vec)
-            .map_err(|_| FsError::InvalidFormat("Failed to parse resized image".into()))?;
-        cr.finalize();
-        let modified = cr.finish();
-
-        // Write back via mmap
-        // Need to resize the mmap first
-        let path = self.path.clone();
-        {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new().write(true).open(&path)
-                .map_err(FsError::Io)?;
-            f.set_len(new_size).map_err(FsError::Io)?;
-            f.write_all(&modified).map_err(FsError::Io)?;
+        if let ImageData::ReadWrite(m) = &self.data {
+            m.flush().map_err(FsError::Io)?;
         }
+        // Drop our mapping before the file grows (required on Windows).
+        let path = self.path.clone();
+        self.data = ImageData::ReadWrite(memmap2::MmapMut::map_anon(1).map_err(FsError::Io)?);
+
+        {
+            let mut b = crate::backing::Backing::open_file(&path)?;
+            b.resize(new_size)?;
+            // Update superblock s_blocks_count at offset 1024+4 (4 bytes LE)
+            b[1024 + 4..1024 + 8].copy_from_slice(&(new_blocks as u32).to_le_bytes());
+            b.flush()?;
+        }
+        let cr = creator::Ext4Creator::open_file(&path)
+            .map_err(|_| FsError::InvalidFormat("Failed to parse resized image".into()))?;
+        cr.finish_file()?;
 
         // Re-open the mmap
         let file = std::fs::OpenOptions::new().read(true).write(true).open(&path)

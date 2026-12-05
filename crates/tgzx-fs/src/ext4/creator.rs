@@ -2,6 +2,8 @@
 // Pure Rust ext4 filesystem image creator and file populator.
 // Replaces mke2fs + e2fsdroid for Android image building.
 
+use std::path::Path;
+use crate::backing::Backing;
 use crate::error::{FsError, FsResult};
 use crate::FileNode;
 use super::types::*;
@@ -65,7 +67,7 @@ fn write_u64(data: &mut [u8], offset: usize, val: u64) {
 /// std::fs::write("system.img", creator.finish())?;
 /// ```
 pub struct Ext4Creator {
-    data: Vec<u8>,
+    data: Backing,
     block_size: u32,
     total_blocks: u64,
     blocks_per_group: u32,
@@ -108,19 +110,8 @@ impl Ext4Creator {
         volume_name: Option<&str>,
         uuid: Option<[u8; 16]>,
     ) -> FsResult<Self> {
-        let block_size = BLOCK_SIZE as u64;
-        let total_blocks = total_bytes / block_size;
-        let num_groups =
-            ((total_blocks + BLOCKS_PER_GROUP as u64 - 1) / BLOCKS_PER_GROUP as u64) as u32;
-
-        // Total inodes needed = file_count + 10 (reserved) + 20% spare
-        let total_inodes_needed = ((file_count + 10) as f64 * 1.2) as u32;
-        let inodes_per_group = ((total_inodes_needed + num_groups - 1) / num_groups).max(64);
-
-        // Round up to multiple of 8 for bitmap alignment
-        let inodes_per_group = (inodes_per_group + 7) & !7;
-
-        Self::new_with_params(total_bytes, volume_name, uuid, Some(inodes_per_group))
+        let ipg = Self::inodes_per_group_for(total_bytes, file_count);
+        Self::new_with_params(total_bytes, volume_name, uuid, Some(ipg))
     }
 
     /// Create with optional volume name and UUID.
@@ -130,11 +121,73 @@ impl Ext4Creator {
         uuid: Option<[u8; 16]>,
         custom_inodes_per_group: Option<u32>,
     ) -> FsResult<Self> {
+        Self::check_min_size(total_bytes)?;
+        let data = Backing::mem(total_bytes as usize);
+        Self::new_with_backing(data, total_bytes, volume_name, uuid, custom_inodes_per_group)
+    }
+
+    fn check_min_size(total_bytes: u64) -> FsResult<()> {
         if total_bytes < BLOCK_SIZE as u64 * 64 {
             return Err(FsError::InvalidFormat(
                 "Image too small: need at least 256 KiB".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// Inodes per group sized for `file_count` files (+10 reserved, +20% spare).
+    fn inodes_per_group_for(total_bytes: u64, file_count: u32) -> u32 {
+        let total_blocks = total_bytes / BLOCK_SIZE as u64;
+        let num_groups =
+            ((total_blocks + BLOCKS_PER_GROUP as u64 - 1) / BLOCKS_PER_GROUP as u64) as u32;
+        let total_inodes_needed = ((file_count + 10) as f64 * 1.2) as u32;
+        let inodes_per_group = ((total_inodes_needed + num_groups - 1) / num_groups).max(64);
+        (inodes_per_group + 7) & !7
+    }
+
+    /// Like [`new_for_file_count`](Self::new_for_file_count), but the image lives in a sparse
+    /// file at `path` (created or truncated) instead of memory. Finish with
+    /// [`finish_file`](Self::finish_file).
+    pub fn create_in_file(path: &Path, total_bytes: u64, file_count: u32) -> FsResult<Self> {
+        Self::create_in_file_with_params(path, total_bytes, file_count, None, None)
+    }
+
+    /// [`create_in_file`](Self::create_in_file) with optional volume name and UUID.
+    pub fn create_in_file_with_params(
+        path: &Path,
+        total_bytes: u64,
+        file_count: u32,
+        volume_name: Option<&str>,
+        uuid: Option<[u8; 16]>,
+    ) -> FsResult<Self> {
+        Self::check_min_size(total_bytes)?;
+        let ipg = Self::inodes_per_group_for(total_bytes, file_count);
+        let data = Backing::create_file(path, total_bytes)?;
+        Self::new_with_backing(data, total_bytes, volume_name, uuid, Some(ipg))
+    }
+
+    /// Opens an existing ext4 image file for modification in place (no full copy in memory).
+    pub fn open_file(path: &Path) -> FsResult<Self> {
+        Self::from_backing(Backing::open_file(path)?)
+    }
+
+    /// Updates the superblock/group counts and flushes the file. The image is the file
+    /// given to [`create_in_file`](Self::create_in_file) or [`open_file`](Self::open_file).
+    pub fn finish_file(mut self) -> FsResult<()> {
+        if self.data.path().is_none() {
+            return Err(FsError::InvalidFormat("finish_file on an in-memory image".into()));
+        }
+        self.update_superblock_counts();
+        self.data.flush()
+    }
+
+    fn new_with_backing(
+        mut data: Backing,
+        total_bytes: u64,
+        volume_name: Option<&str>,
+        uuid: Option<[u8; 16]>,
+        custom_inodes_per_group: Option<u32>,
+    ) -> FsResult<Self> {
 
         let inodes_per_group = custom_inodes_per_group.unwrap_or(INODES_PER_GROUP);
 
@@ -144,8 +197,6 @@ impl Ext4Creator {
         let total_inodes = num_groups * inodes_per_group;
         let desc_size: u16 = 64; // 64-bit mode
 
-        // Allocate zeroed image
-        let mut data = vec![0u8; total_bytes as usize];
 
         // GDT starts at block 1
         let gdt_offset = BLOCK_SIZE as u64; // block 1
@@ -287,6 +338,10 @@ impl Ext4Creator {
     /// Parses the superblock to recover allocation state, allowing add/delete
     /// operations on an image that was previously created or extracted.
     pub fn from_existing_data(data: Vec<u8>) -> FsResult<Self> {
+        Self::from_backing(Backing::Mem(data))
+    }
+
+    fn from_backing(data: Backing) -> FsResult<Self> {
         use super::superblock::Superblock;
 
         let sb = Superblock::parse(&data)?;
@@ -317,9 +372,18 @@ impl Ext4Creator {
     }
 
     /// Consume the creator and return the raw image data.
+    ///
+    /// For a file-backed creator this returns a copy of the whole image (meant for tests);
+    /// use [`finish_file`](Self::finish_file) there instead.
     pub fn finish(mut self) -> Vec<u8> {
         self.update_superblock_counts();
-        self.data
+        match self.data {
+            Backing::Mem(v) => v,
+            Backing::File { ref map, .. } => {
+                let _ = map.flush();
+                map.to_vec()
+            }
+        }
     }
 
     /// Update superblock and group descriptor counts in-place.
