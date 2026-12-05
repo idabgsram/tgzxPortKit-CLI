@@ -1,0 +1,12 @@
+[package]
+name = "tgzx-workspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tgzx-fs = { path = "../tgzx-fs" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3"
