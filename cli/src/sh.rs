@@ -9,7 +9,11 @@ use tgzx_sh::{run_script, Diag, RunOptions};
 
 #[derive(Args)]
 pub struct ShArgs {
-    /// Script to run
+    /// Only parse: check the scripts (dirs are walked for *.sh) for syntax errors and
+    /// commands the built-in shell does not have
+    #[arg(long)]
+    check: bool,
+    /// Script to run (with --check: first path to check)
     script: PathBuf,
     /// Positional arguments for the script (use `--` before ones starting with `-`)
     args: Vec<String>,
@@ -28,8 +32,39 @@ fn diag(d: &Diag) -> Value {
     json!({ "file": d.file, "line": d.line, "command": d.command, "message": d.message })
 }
 
-/// Runs the script; returns the process exit code.
+fn check(a: ShArgs, json_out: bool) -> Result<i32> {
+    let mut paths = vec![a.script];
+    paths.extend(a.args.into_iter().map(PathBuf::from));
+    let r = tgzx_sh::check_scripts(&paths);
+    if json_out {
+        let unsupported: serde_json::Map<String, Value> = r
+            .unsupported
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::Array(v.iter().map(diag).collect())))
+            .collect();
+        let v = json!({
+            "files": r.files,
+            "parse_errors": r.parse_errors.iter().map(diag).collect::<Vec<_>>(),
+            "unsupported": unsupported,
+        });
+        println!("{v}");
+    } else {
+        for e in &r.parse_errors {
+            println!("parse error: {e}");
+        }
+        for (cmd, uses) in &r.unsupported {
+            println!("unsupported: {cmd} ({} uses, first at {}:{})", uses.len(), uses[0].file, uses[0].line);
+        }
+        println!("{} files, {} parse errors, {} unsupported commands", r.files, r.parse_errors.len(), r.unsupported.len());
+    }
+    Ok(if r.parse_errors.is_empty() && r.unsupported.is_empty() { 0 } else { 1 })
+}
+
+/// Runs the script (or the check); returns the process exit code.
 pub fn run(a: ShArgs, json_out: bool) -> Result<i32> {
+    if a.check {
+        return check(a, json_out);
+    }
     let scratch = tempfile::Builder::new().prefix("tgzx-sh-").tempdir().context("creating the scratch dir")?;
     let cwd = match a.cwd {
         Some(c) => c,

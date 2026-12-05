@@ -233,3 +233,16 @@ fn sh_runs_script_and_reports_errors() {
     assert_eq!(v["error"]["command"], "frobnicate");
     assert_eq!(v["error"]["line"], 2);
 }
+
+#[test]
+fn sh_check_reports_files_and_unsupported() {
+    let t = tempfile::tempdir().unwrap();
+    std::fs::write(t.path().join("a.sh"), "echo ok\nfrobnicate\n").unwrap();
+    std::fs::write(t.path().join("b.sh"), "if true; then\n").unwrap();
+    let r = tgzx().args(["--json", "sh", "--check", t.path().to_str().unwrap()]).output().unwrap();
+    assert_eq!(r.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_eq!(v["files"], 2);
+    assert_eq!(v["parse_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(v["unsupported"]["frobnicate"][0]["line"], 2);
+}

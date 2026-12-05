@@ -6,10 +6,13 @@
 //! its file and line.
 
 mod builtins;
+mod check;
 mod engine;
 pub mod paths;
 
 use std::path::{Path, PathBuf};
+
+pub use check::{check_scripts, supported_commands, CheckReport};
 
 /// What a script run may see and touch.
 #[derive(Clone, Debug, Default)]
