@@ -83,3 +83,28 @@ fn unknown_device_sdk_is_an_error() {
         other => panic!("{:?}", other.map(|_| ())),
     }
 }
+
+#[test]
+fn changed_super_is_extracted_again() {
+    let t = tempfile::tempdir().unwrap();
+    let res = recipe(t.path(), SRC_CFG, DEV_CFG);
+    let inputs = t.path().join("work/inputs");
+    load(&res, "rom", "dev", "debug", &inputs).unwrap();
+    // a new source super whose system partition has the same size but other content
+    let sys = t.path().join("fx/sys2.img");
+    ext4(&sys, &[("system/build.prop", sysprop(36).as_bytes()), ("system/app/New.apk", b"new")]);
+    let prod = t.path().join("fx/prod.img");
+    let ven = t.path().join("fx/ven.img");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    super_img(
+        &res.join("sources/rom/images/super.img"),
+        &[("system", Some(&sys)), ("product", Some(&prod)), ("vendor", Some(&ven))],
+        false,
+        true,
+    );
+    let (_, i) = load(&res, "rom", "dev", "debug", &inputs).unwrap();
+    let root = tgzx_fs::ext4::Ext4Image::open(&i.source["system"]).unwrap().build_tree().unwrap();
+    let app = root.children.iter().find(|c| c.name == "system").unwrap().children.iter().find(|c| c.name == "app").unwrap();
+    let names: Vec<_> = app.children.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["New.apk"], "stale extraction reused");
+}

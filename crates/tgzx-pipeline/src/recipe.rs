@@ -220,9 +220,15 @@ impl Finder {
         let size = meta.partition_size(&name).unwrap_or(0);
         io(&self.out, std::fs::create_dir_all(&self.out))?;
         let out = self.out.join(format!("{name}.img"));
-        let cached = std::fs::metadata(&out).map(|m| m.len() == size).unwrap_or(false);
+        // the extraction is reused only while the super image it came from is unchanged
+        let stamp_file = self.out.join(format!("{name}.img.from"));
+        let stamp = super_stamp(&sup)?;
+        let cached = std::fs::metadata(&out).map(|m| m.len() == size).unwrap_or(false)
+            && std::fs::read_to_string(&stamp_file).is_ok_and(|s| s == stamp);
         if !cached {
+            let _ = std::fs::remove_file(&stamp_file);
             lpunpack_partition(&sup, &name, &out)?;
+            io(&stamp_file, std::fs::write(&stamp_file, &stamp))?;
         }
         self.raw(&out, &name).map(Some)
     }
@@ -237,6 +243,13 @@ impl Finder {
         tgzx_fs::sparse::unsparse(f, &out)?;
         Ok(out)
     }
+}
+
+/// Path, size and mtime of a super image: what an extraction from it is keyed by.
+fn super_stamp(sup: &Path) -> PResult<String> {
+    let m = io(sup, std::fs::metadata(sup))?;
+    let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
+    Ok(format!("{}\n{}\n{}\n", sup.display(), m.len(), mtime.as_nanos()))
 }
 
 fn is_sparse(f: &Path) -> PResult<bool> {
