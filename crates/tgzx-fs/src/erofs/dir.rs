@@ -128,7 +128,7 @@ mod tests {
         let mut block = vec![0u8; total];
 
         // Write headers
-        for (i, ((name, nid, ft), nameoff)) in entries.iter().zip(&nameoffs).enumerate() {
+        for (i, ((_name, nid, ft), nameoff)) in entries.iter().zip(&nameoffs).enumerate() {
             let base = i * EROFS_DIRENT_SIZE;
             block[base..base+8].copy_from_slice(&nid.to_le_bytes());
             block[base+8..base+10].copy_from_slice(&nameoff.to_le_bytes());

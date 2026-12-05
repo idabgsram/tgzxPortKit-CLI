@@ -795,8 +795,8 @@ fn decode_extents(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::path::PathBuf;
+    
+    
 
     // --- COMPRESSED_COMPACT (layout=3) tests using camon40 system.img ---
 

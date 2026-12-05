@@ -122,7 +122,7 @@ mod tests {
         let mut data = Vec::new();
 
         // Entry: name_index=6 (security), name="selinux", value at offset within entries area
-        let entry_size = 16 + 7; // 23, padded to 24
+        let _entry_size = 16 + 7; // 23, padded to 24
         let padded_entry = 24;
         let value_offset = padded_entry; // value starts right after entry
 

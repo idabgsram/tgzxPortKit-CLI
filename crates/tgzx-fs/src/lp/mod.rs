@@ -6,7 +6,7 @@
 //!
 //! ```ignore
 //! use std::path::Path;
-//! use app_lib::fs::lp::{lpunpack, lpmake, LpMakeArgs, LpGroup, LpPartition};
+//! use tgzx_fs::lp::{lpunpack, lpmake, LpMakeArgs, LpGroup, LpPartition};
 //! use std::collections::HashMap;
 //!
 //! // Unpack a super.img
@@ -37,7 +37,7 @@ pub mod parser;
 pub mod builder;
 
 #[allow(unused_imports)]
-pub use builder::{lpmake, lpunpack, LpGroup, LpMakeArgs, LpPartition};
+pub use builder::{lpmake, lpunpack, lpunpack_partition, LpGroup, LpMakeArgs, LpPartition};
 #[allow(unused_imports)]
 pub use parser::open_super_img;
 #[allow(unused_imports)]

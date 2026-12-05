@@ -389,7 +389,7 @@ impl Ext4Image {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::path::PathBuf;
+    
+    
 
 }

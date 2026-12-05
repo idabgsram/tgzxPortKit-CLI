@@ -67,6 +67,19 @@ pub fn lpmake(args: &LpMakeArgs, output: &Path) -> FsResult<()> {
         }
     }
 
+    for g in &args.groups {
+        if g.max_size == 0 {
+            continue;
+        }
+        let used: u64 = args.partitions.iter().filter(|p| p.group == g.name).map(|p| p.size).sum();
+        if used > g.max_size {
+            return Err(FsError::InvalidFormat(format!(
+                "Group '{}': partitions need {} bytes but max_size is {}",
+                g.name, used, g.max_size
+            )));
+        }
+    }
+
     // ── Layout: where does partition data start? ──────────────────────────────
     // Geometry (2 × 4 KiB) + primary + backup metadata slots
     let metadata_region =
@@ -104,6 +117,24 @@ pub fn lpmake(args: &LpMakeArgs, output: &Path) -> FsResult<()> {
             num_extents,
             group_index,
         });
+    }
+
+    if sector_cursor * 512 > args.device_size {
+        return Err(FsError::InvalidFormat(format!(
+            "Partitions need {} bytes but the super device is {} bytes",
+            sector_cursor * 512, args.device_size
+        )));
+    }
+    for p in &args.partitions {
+        if let Some(img) = args.images.get(&p.name) {
+            let n = crate::sparse::RawView::open(img)?.len();
+            if n > p.size {
+                return Err(FsError::InvalidFormat(format!(
+                    "Image for '{}' is {} bytes, larger than the partition ({} bytes)",
+                    p.name, n, p.size
+                )));
+            }
+        }
     }
 
     let groups: Vec<LpMetadataPartitionGroup> = args.groups.iter().map(|g| {
@@ -163,149 +194,161 @@ fn write_raw_super(
     extents: &[LpMetadataExtent],
     data_start: u64,
 ) -> FsResult<()> {
-    use std::fs::File;
+    use std::io::{BufWriter, Seek, SeekFrom};
 
-    let mut f = File::create(output)?;
+    let file = std::fs::File::create(output)?;
+    let mut f = BufWriter::with_capacity(4 << 20, file);
+    let meta = metadata_region(geom_bytes, blob, args, data_start);
+    f.write_all(&meta)?;
 
-    // Reserved block (4 KiB zeros)
-    write_zeros(&mut f, 4096)?;
-
-    // Primary geometry
-    f.write_all(geom_bytes)?;
-
-    // Backup geometry
-    f.write_all(geom_bytes)?;
-
-    // Primary metadata slots
-    let slot_buf = padded_slot(blob, args.metadata_size as usize);
-    for _ in 0..args.metadata_slots {
-        f.write_all(&slot_buf)?;
-    }
-    // Backup metadata slots
-    for _ in 0..args.metadata_slots {
-        f.write_all(&slot_buf)?;
-    }
-
-    // Pad up to data_start
-    let written = 4096u64
-        + 2 * 4096u64
-        + 2 * (args.metadata_slots as u64) * (args.metadata_size as u64);
-    if data_start > written {
-        write_zeros(&mut f, (data_start - written) as usize)?;
-    }
-
-    // Write partition data
+    // Partition data at its extent; zero ranges are left as holes.
     for p in partitions {
-        if let Some(img_path) = args.images.get(&p.name) {
-            let img_data = std::fs::read(img_path)?;
-            f.write_all(&img_data)?;
-            // Pad to sector boundary
-            let rem = img_data.len() % 512;
-            if rem != 0 {
-                write_zeros(&mut f, 512 - rem)?;
-            }
-        } else {
-            // No source image: write zeros for the allocated extent
-            for i in 0..p.num_extents {
-                if let Some(ext) = extents.get((p.first_extent_index + i) as usize) {
-                    write_zeros(&mut f, ext.size_bytes() as usize)?;
-                }
-            }
-        }
+        let Some(img_path) = args.images.get(&p.name) else { continue };
+        let Some(ext) = extents.get(p.first_extent_index as usize).filter(|_| p.num_extents > 0) else {
+            continue;
+        };
+        let mut src = crate::sparse::RawView::open(img_path)?;
+        f.seek(SeekFrom::Start(ext.target_data * 512))?;
+        let n = src.len();
+        src.copy_range(0, n, &mut f)?;
     }
-
+    let file = f.into_inner().map_err(|e| FsError::Io(e.into_error()))?;
+    file.set_len(args.device_size)?;
     Ok(())
 }
 
-/// Sparse chunk kind for inline sparse building.
-#[derive(Debug)]
-enum SparseChunkKind {
-    Raw(Vec<u8>),
-    Fill(u32),
-    DontCare,
+/// Reserved block, both geometry copies, primary + backup metadata slots, zero-padded to
+/// `data_start` (a few hundred KiB at most).
+fn metadata_region(geom_bytes: &[u8], blob: &[u8], args: &LpMakeArgs, data_start: u64) -> Vec<u8> {
+    let mut m = vec![0u8; 4096];
+    for _ in 0..2 {
+        m.extend_from_slice(geom_bytes);
+        m.resize(m.len().div_ceil(4096) * 4096, 0);
+    }
+    let slot_buf = padded_slot(blob, args.metadata_size as usize);
+    for _ in 0..2 * args.metadata_slots {
+        m.extend_from_slice(&slot_buf);
+    }
+    if (m.len() as u64) < data_start {
+        m.resize(data_start as usize, 0);
+    }
+    m
 }
 
-/// A merged sparse chunk with block count.
-#[derive(Debug)]
-struct SparseChunk {
-    kind: SparseChunkKind,
-    block_count: u32,
+/// Streaming Android-sparse writer: coalesces runs of DONT_CARE / FILL / RAW blocks and
+/// writes each chunk as soon as its run ends (RAW runs are capped at 4 MiB). The chunk
+/// count is patched into the header at the end.
+struct SparseOut<W: Write + std::io::Seek> {
+    out: W,
+    bs: usize,
+    chunks: u32,
+    blocks: u64,
+    run: Run,
+    raw: Vec<u8>,
 }
 
-/// Classify a 4 KiB block as DONT_CARE, FILL, or RAW.
-/// Used for metadata regions where zero blocks can safely be DONT_CARE.
-fn classify_sparse_block(block: &[u8]) -> SparseChunkKind {
-    debug_assert_eq!(block.len() % 4, 0);
-    if block.iter().all(|&b| b == 0) {
-        return SparseChunkKind::DontCare;
-    }
-    let fill_val = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
-    if block.chunks_exact(4).all(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]) == fill_val) {
-        return SparseChunkKind::Fill(fill_val);
-    }
-    SparseChunkKind::Raw(block.to_vec())
+#[derive(PartialEq, Clone, Copy)]
+enum Run {
+    None,
+    DontCare(u32),
+    Fill(u32, u32),
+    Raw,
 }
 
-/// Classify a 4 KiB block for partition data — zero blocks become FILL(0)
-/// instead of DONT_CARE so partition size is preserved when unsparse'd.
-fn classify_partition_block(block: &[u8]) -> SparseChunkKind {
-    debug_assert_eq!(block.len() % 4, 0);
-    let fill_val = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
-    if block.chunks_exact(4).all(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]) == fill_val) {
-        return SparseChunkKind::Fill(fill_val);
-    }
-    SparseChunkKind::Raw(block.to_vec())
-}
+const RAW_RUN_MAX: usize = 4 << 20;
 
-/// Push N zero-fill blocks, coalescing with the previous chunk if possible.
-fn push_fill_zero_blocks(chunks: &mut Vec<SparseChunk>, count: u32) {
-    if count == 0 {
-        return;
+impl<W: Write + std::io::Seek> SparseOut<W> {
+    fn new(mut out: W, bs: u32, total_blocks: u32) -> FsResult<Self> {
+        write_sparse_header(&mut out, bs, total_blocks, 0)?;
+        Ok(Self { out, bs: bs as usize, chunks: 0, blocks: 0, run: Run::None, raw: Vec::new() })
     }
-    if let Some(last) = chunks.last_mut() {
-        if matches!(last.kind, SparseChunkKind::Fill(0)) {
-            last.block_count += count;
-            return;
+
+    fn flush_run(&mut self) -> FsResult<()> {
+        let (ctype, nblk, payload): (u16, u32, Option<Vec<u8>>) = match self.run {
+            Run::None => return Ok(()),
+            Run::DontCare(n) => (0xCAC3, n, None),
+            Run::Fill(v, n) => (0xCAC2, n, Some(v.to_le_bytes().to_vec())),
+            Run::Raw => ((0xCAC1), (self.raw.len() / self.bs) as u32, None),
+        };
+        let data_len = match (&payload, ctype) {
+            (Some(p), _) => p.len(),
+            (None, 0xCAC1) => self.raw.len(),
+            _ => 0,
+        };
+        self.out.write_all(&ctype.to_le_bytes())?;
+        self.out.write_all(&0u16.to_le_bytes())?;
+        self.out.write_all(&nblk.to_le_bytes())?;
+        self.out.write_all(&(12 + data_len as u32).to_le_bytes())?;
+        if let Some(p) = payload {
+            self.out.write_all(&p)?;
+        } else if ctype == 0xCAC1 {
+            self.out.write_all(&self.raw)?;
+            self.raw.clear();
         }
+        self.chunks += 1;
+        self.blocks += nblk as u64;
+        self.run = Run::None;
+        Ok(())
     }
-    chunks.push(SparseChunk { kind: SparseChunkKind::Fill(0), block_count: count });
-}
 
-/// Push N DONT_CARE blocks, coalescing with the previous chunk if possible.
-fn push_dont_care_blocks(chunks: &mut Vec<SparseChunk>, count: u32) {
-    if count == 0 {
-        return;
-    }
-    if let Some(last) = chunks.last_mut() {
-        if matches!(last.kind, SparseChunkKind::DontCare) {
-            last.block_count += count;
-            return;
+    fn dont_care(&mut self, n: u32) -> FsResult<()> {
+        if n == 0 {
+            return Ok(());
         }
+        if let Run::DontCare(c) = self.run {
+            self.run = Run::DontCare(c + n);
+            return Ok(());
+        }
+        self.flush_run()?;
+        self.run = Run::DontCare(n);
+        Ok(())
     }
-    chunks.push(SparseChunk { kind: SparseChunkKind::DontCare, block_count: count });
-}
 
-/// Append a block-classified chunk into the running list, coalescing same-kind runs.
-fn push_sparse_chunk(chunks: &mut Vec<SparseChunk>, kind: SparseChunkKind) {
-    if let Some(last) = chunks.last_mut() {
-        match (&mut last.kind, &kind) {
-            (SparseChunkKind::DontCare, SparseChunkKind::DontCare) => {
-                last.block_count += 1;
-                return;
-            }
-            (SparseChunkKind::Fill(v1), SparseChunkKind::Fill(v2)) if *v1 == *v2 => {
-                last.block_count += 1;
-                return;
-            }
-            (SparseChunkKind::Raw(ref mut data), SparseChunkKind::Raw(ref new_data)) => {
-                data.extend_from_slice(new_data);
-                last.block_count += 1;
-                return;
-            }
-            _ => {}
+    fn fill(&mut self, v: u32, n: u32) -> FsResult<()> {
+        if n == 0 {
+            return Ok(());
         }
+        if let Run::Fill(w, c) = self.run {
+            if w == v {
+                self.run = Run::Fill(v, c + n);
+                return Ok(());
+            }
+        }
+        self.flush_run()?;
+        self.run = Run::Fill(v, n);
+        Ok(())
     }
-    chunks.push(SparseChunk { kind, block_count: 1 });
+
+    /// One block of data; `zero_is_dont_care` maps all-zero blocks to DONT_CARE.
+    fn block(&mut self, b: &[u8], zero_is_dont_care: bool) -> FsResult<()> {
+        let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let uniform = b.chunks_exact(4).all(|w| w == &b[0..4]);
+        if uniform && v == 0 && zero_is_dont_care {
+            return self.dont_care(1);
+        }
+        if uniform {
+            return self.fill(v, 1);
+        }
+        if self.run != Run::Raw || self.raw.len() >= RAW_RUN_MAX {
+            self.flush_run()?;
+            self.run = Run::Raw;
+        }
+        self.raw.extend_from_slice(b);
+        Ok(())
+    }
+
+    fn finish(mut self, total_blocks: u32) -> FsResult<()> {
+        self.flush_run()?;
+        if self.blocks != total_blocks as u64 {
+            return Err(FsError::InvalidFormat(format!(
+                "sparse writer produced {} blocks, expected {total_blocks}", self.blocks
+            )));
+        }
+        self.out.seek(std::io::SeekFrom::Start(20))?;
+        self.out.write_all(&self.chunks.to_le_bytes())?;
+        self.out.flush()?;
+        Ok(())
+    }
 }
 
 /// Write the sparse file header to the output.
@@ -322,34 +365,6 @@ fn write_sparse_header(out: &mut impl Write, block_size: u32, total_blocks: u32,
     Ok(())
 }
 
-/// Write a single sparse chunk header + data to the output.
-fn write_sparse_chunk_record(out: &mut impl Write, chunk: &SparseChunk) -> FsResult<()> {
-    match &chunk.kind {
-        SparseChunkKind::DontCare => {
-            out.write_all(&0xCAC3u16.to_le_bytes())?;
-            out.write_all(&0u16.to_le_bytes())?;
-            out.write_all(&chunk.block_count.to_le_bytes())?;
-            out.write_all(&12u32.to_le_bytes())?;
-        }
-        SparseChunkKind::Fill(val) => {
-            out.write_all(&0xCAC2u16.to_le_bytes())?;
-            out.write_all(&0u16.to_le_bytes())?;
-            out.write_all(&chunk.block_count.to_le_bytes())?;
-            out.write_all(&16u32.to_le_bytes())?; // 12 header + 4 fill
-            out.write_all(&val.to_le_bytes())?;
-        }
-        SparseChunkKind::Raw(data) => {
-            let total_sz = 12u32 + data.len() as u32;
-            out.write_all(&0xCAC1u16.to_le_bytes())?;
-            out.write_all(&0u16.to_le_bytes())?;
-            out.write_all(&chunk.block_count.to_le_bytes())?;
-            out.write_all(&total_sz.to_le_bytes())?;
-            out.write_all(data)?;
-        }
-    }
-    Ok(())
-}
-
 fn write_sparse_super(
     output: &Path,
     _geom: &LpMetadataGeometry,
@@ -360,114 +375,58 @@ fn write_sparse_super(
     extents: &[LpMetadataExtent],
     data_start: u64,
 ) -> FsResult<()> {
-    use std::fs::File;
     use std::io::BufWriter;
-
-    const BLOCK_SIZE: u32 = 4096;
     const BS: u64 = 4096;
-
-    // Total blocks in the full device (sparse Size field must equal device_size)
     let total_blocks = (args.device_size / BS) as u32;
+    let mut sp = SparseOut::new(BufWriter::with_capacity(4 << 20, std::fs::File::create(output)?), BS as u32, total_blocks)?;
 
-    // ── Build the metadata region as raw bytes ─────────────────────────────────
-    let mut meta_region = Vec::<u8>::new();
-
-    // Reserved block (4 KiB zeros)
-    meta_region.resize(4096, 0);
-
-    // Primary geometry + backup geometry
-    meta_region.extend_from_slice(geom_bytes);
-    let geom_padded_len = 4096; // geometry is padded to 4096
-    if geom_bytes.len() < geom_padded_len {
-        meta_region.resize(meta_region.len() + geom_padded_len - geom_bytes.len(), 0);
-    }
-    meta_region.extend_from_slice(geom_bytes);
-    if geom_bytes.len() < geom_padded_len {
-        meta_region.resize(meta_region.len() + geom_padded_len - geom_bytes.len(), 0);
+    // Metadata region: zero blocks may be DONT_CARE.
+    let meta = metadata_region(geom_bytes, blob, args, data_start);
+    for b in meta.chunks(BS as usize) {
+        let mut block = [0u8; BS as usize];
+        block[..b.len()].copy_from_slice(b);
+        sp.block(&block, true)?;
     }
 
-    // Primary metadata slots
-    let slot_buf = padded_slot(blob, args.metadata_size as usize);
-    for _ in 0..args.metadata_slots {
-        meta_region.extend_from_slice(&slot_buf);
-    }
-    // Backup metadata slots
-    for _ in 0..args.metadata_slots {
-        meta_region.extend_from_slice(&slot_buf);
-    }
-
-    // Pad up to data_start
-    if (meta_region.len() as u64) < data_start {
-        meta_region.resize(data_start as usize, 0);
-    }
-
-    // ── Classify metadata region blocks ────────────────────────────────────────
-    let mut chunks: Vec<SparseChunk> = Vec::new();
-    {
-        let mut offset = 0usize;
-        while offset < meta_region.len() {
-            let end = (offset + BS as usize).min(meta_region.len());
-            let mut block = [0u8; 4096];
-            let n = end - offset;
-            block[..n].copy_from_slice(&meta_region[offset..end]);
-            push_sparse_chunk(&mut chunks, classify_sparse_block(&block));
-            offset += BS as usize;
-        }
-    }
-
-    // ── Process each partition: read raw image data, classify blocks ──────────
+    // Partitions are laid out back to back from data_start.
+    let mut buf = vec![0u8; RAW_RUN_MAX];
     for p in partitions {
-        let extent_blocks: u32 = (0..p.num_extents)
+        let extent_blocks: u64 = (0..p.num_extents)
             .filter_map(|i| extents.get((p.first_extent_index + i) as usize))
-            .map(|ext| (ext.size_bytes() / BS) as u32)
+            .map(|ext| ext.size_bytes() / BS)
             .sum();
-
-        if let Some(img_path) = args.images.get(&p.name) {
-            let img_data = std::fs::read(img_path)?;
-            let img_blocks = ((img_data.len() as u64 + BS - 1) / BS) as u32;
-
-            // Classify each block of the image — use partition-aware
-            // classifier so zero blocks become FILL(0), preserving
-            // partition size when the sparse image is unsparse'd.
-            let mut pos = 0usize;
-            while pos < img_data.len() {
-                let end = (pos + BS as usize).min(img_data.len());
-                let mut block = [0u8; 4096];
-                let n = end - pos;
-                block[..n].copy_from_slice(&img_data[pos..end]);
-                push_sparse_chunk(&mut chunks, classify_partition_block(&block));
-                pos += BS as usize;
+        let Some(img_path) = args.images.get(&p.name) else {
+            sp.dont_care(extent_blocks as u32)?;
+            continue;
+        };
+        let mut src = crate::sparse::RawView::open(img_path)?;
+        let len = src.len();
+        let mut off = 0u64;
+        while off < len {
+            let n = ((len - off) as usize).min(buf.len());
+            src.read_at(off, &mut buf[..n])?;
+            let padded = n.div_ceil(BS as usize) * BS as usize;
+            buf[n..padded].fill(0);
+            // Zero blocks inside a partition stay FILL(0) so its size survives unsparsing.
+            for b in buf[..padded].chunks(BS as usize) {
+                sp.block(b, false)?;
             }
-
-            // Pad with zero-fill if extent is larger than image data
-            // (DONT_CARE would truncate the partition when unsparse'd)
-            if extent_blocks > img_blocks {
-                let pad = extent_blocks - img_blocks;
-                push_fill_zero_blocks(&mut chunks, pad);
-            }
-        } else if extent_blocks > 0 {
-            // No source image: emit DONT_CARE for the full extent
-            push_dont_care_blocks(&mut chunks, extent_blocks);
+            off += n as u64;
+        }
+        let img_blocks = len.div_ceil(BS);
+        if extent_blocks > img_blocks {
+            sp.fill(0, (extent_blocks - img_blocks) as u32)?;
         }
     }
 
-    // ── Pad remaining space to full device_size with DONT_CARE ─────────────────
-    let blocks_accounted: u32 = chunks.iter().map(|c| c.block_count).sum();
-    if blocks_accounted < total_blocks {
-        push_dont_care_blocks(&mut chunks, total_blocks - blocks_accounted);
+    let used = data_start / BS + partitions.iter()
+        .flat_map(|p| (0..p.num_extents).filter_map(move |i| extents.get((p.first_extent_index + i) as usize)))
+        .map(|e| e.size_bytes() / BS)
+        .sum::<u64>();
+    if (total_blocks as u64) > used {
+        sp.dont_care((total_blocks as u64 - used) as u32)?;
     }
-
-    // ── Write sparse file ──────────────────────────────────────────────────────
-    let num_chunks = chunks.len() as u32;
-    let mut out = BufWriter::new(File::create(output)?);
-
-    write_sparse_header(&mut out, BLOCK_SIZE, total_blocks, num_chunks)?;
-    for chunk in &chunks {
-        write_sparse_chunk_record(&mut out, chunk)?;
-    }
-    out.flush()?;
-
-    Ok(())
+    sp.finish(total_blocks)
 }
 
 // ── Internal: metadata blob construction ─────────────────────────────────────
@@ -570,86 +529,57 @@ pub fn build_metadata_blob_with_flags(
 
 /// Extract partition images from a super.img (raw or sparse).
 ///
-/// Returns the list of partition names that were extracted.
+/// Sparse input is read in place through its chunk index (no raw copy). Partitions with no
+/// extents produce no file. Returns the names of the extracted partitions.
 pub fn lpunpack(super_img: &Path, output_dir: &Path) -> FsResult<Vec<String>> {
-    use super::parser::open_super_img;
-    use std::io::{Read, Seek, SeekFrom};
-    use crate::sparse::{is_sparse_image, unsparse};
-
     std::fs::create_dir_all(output_dir)?;
-
-    // Determine if we need to unsparse
-    let raw_path: Option<PathBuf>;
-    let work_path: &Path = {
-        let mut hdr = [0u8; 4];
-        let mut pf = std::fs::File::open(super_img)?;
-        pf.read_exact(&mut hdr).ok();
-        if is_sparse_image(&hdr) {
-            let tmp = std::env::temp_dir().join(format!(
-                "lp_unpack_{}.img",
-                super_img.file_name().and_then(|n| n.to_str()).unwrap_or("super")
-            ));
-            unsparse(super_img, &tmp)?;
-            raw_path = Some(tmp);
-            raw_path.as_deref().unwrap()
-        } else {
-            raw_path = None;
-            super_img
-        }
-    };
-
-    let meta = open_super_img(work_path)?;
+    let mut view = crate::sparse::RawView::open(super_img)?;
+    let meta = super::parser::read_metadata(&mut view)?;
     let mut out_names = Vec::new();
-
-    let mut raw_file = std::fs::File::open(work_path)?;
-
     for p in &meta.partitions {
-        let exts = meta.partition_extents(p);
-        if exts.is_empty() {
+        if meta.partition_extents(p).is_empty() {
             continue;
         }
-
-        let out_path = output_dir.join(format!("{}.img", p.name));
-        let mut out_file = std::fs::File::create(&out_path)?;
-
-        for ext in exts {
-            if ext.target_type != LP_TARGET_TYPE_LINEAR {
-                return Err(FsError::UnsupportedFeature(format!(
-                    "Non-linear extent target_type={} for partition '{}'",
-                    ext.target_type, p.name
-                )));
-            }
-            let byte_offset = ext.target_data * 512;
-            raw_file.seek(SeekFrom::Start(byte_offset))?;
-
-            let mut remaining = ext.size_bytes() as usize;
-            let mut buf = vec![0u8; 1024 * 1024]; // 1 MiB copy buffer
-            while remaining > 0 {
-                let n = remaining.min(buf.len());
-                raw_file.read_exact(&mut buf[..n])?;
-                out_file.write_all(&buf[..n])?;
-                remaining -= n;
-            }
-        }
-
+        extract_partition(&mut view, &meta, p, &output_dir.join(format!("{}.img", p.name)))?;
         out_names.push(p.name.clone());
     }
-
-    // Clean up temp file
-    if let Some(tmp) = raw_path {
-        let _ = std::fs::remove_file(tmp);
-    }
-
     Ok(out_names)
 }
 
-// ── Small helpers ─────────────────────────────────────────────────────────────
-
-fn write_zeros<W: Write>(w: &mut W, n: usize) -> FsResult<()> {
-    let zeros = vec![0u8; n];
-    w.write_all(&zeros)?;
-    Ok(())
+/// Extract one partition `name` of a raw or sparse super image to `output`.
+/// Returns the bytes written.
+pub fn lpunpack_partition(super_img: &Path, name: &str, output: &Path) -> FsResult<u64> {
+    let mut view = crate::sparse::RawView::open(super_img)?;
+    let meta = super::parser::read_metadata(&mut view)?;
+    let p = meta.partitions.iter().find(|p| p.name == name).ok_or_else(|| {
+        FsError::InvalidFormat(format!("No partition named '{name}' in {}", super_img.display()))
+    })?;
+    extract_partition(&mut view, &meta, p, output)
 }
+
+fn extract_partition(
+    view: &mut crate::sparse::RawView,
+    meta: &LpMetadata,
+    p: &LpMetadataPartition,
+    output: &Path,
+) -> FsResult<u64> {
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(output)?);
+    let mut total = 0u64;
+    for ext in meta.partition_extents(p) {
+        if ext.target_type != LP_TARGET_TYPE_LINEAR {
+            return Err(FsError::UnsupportedFeature(format!(
+                "Non-linear extent target_type={} for partition '{}'",
+                ext.target_type, p.name
+            )));
+        }
+        view.copy_range(ext.target_data * 512, ext.size_bytes(), &mut out)?;
+        total += ext.size_bytes();
+    }
+    out.flush()?;
+    Ok(total)
+}
+
+// ── Small helpers ─────────────────────────────────────────────────────────────
 
 fn padded_slot(blob: &[u8], slot_size: usize) -> Vec<u8> {
     let mut v = vec![0u8; slot_size];
@@ -661,8 +591,8 @@ fn padded_slot(blob: &[u8], slot_size: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::types::*;
-    use super::super::parser::parse_metadata;
+    
+    
 
     fn simple_args(device_size: u64) -> LpMakeArgs {
         LpMakeArgs {
@@ -690,9 +620,8 @@ mod tests {
         let args = simple_args(512 * 1024 * 1024);
         lpmake(&args, &tmp).expect("lpmake should succeed");
 
-        // Parse it back
-        let data = std::fs::read(&tmp).expect("read output image");
-        let meta = parse_metadata(&data).expect("parse lpmake output");
+        // Parse it back (metadata region only)
+        let meta = super::super::parser::open_super_img(&tmp).expect("parse lpmake output");
 
         assert_eq!(meta.partitions.len(), 1);
         assert_eq!(meta.partitions[0].name, "system");
@@ -710,7 +639,8 @@ mod tests {
         lpmake(&args, &tmp).expect("lpmake sparse should succeed");
 
         // Sparse file must start with sparse magic
-        let data = std::fs::read(&tmp).expect("read sparse output");
+        let mut data = [0u8; 4];
+        std::io::Read::read_exact(&mut std::fs::File::open(&tmp).unwrap(), &mut data).unwrap();
         let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
         assert_eq!(magic, 0xED26FF3A, "output should be sparse");
 

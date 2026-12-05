@@ -1008,7 +1008,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use crate::FileNode;
-    use crate::erofs::{ErofsImage, types::*};
+    
     use crate::erofs::dir::parse_dir_entries;
     use crate::erofs::inode::Inode;
     use crate::erofs::xattr::{read_xattrs, get_selinux_context};
@@ -1302,7 +1302,7 @@ mod tests {
     #[test]
     fn test_subdirectory_traversal() {
         let (image, _tmp) = build_test_image();
-        let sb = Superblock::parse(&image).unwrap();
+        let _sb = Superblock::parse(&image).unwrap();
         let img = crate::erofs::ErofsImage::open(_tmp.path()).unwrap();
 
         // Build full tree with the reader

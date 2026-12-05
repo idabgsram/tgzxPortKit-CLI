@@ -182,113 +182,34 @@ where
 // ── Public helpers ────────────────────────────────────────────────────────────
 
 /// Open and parse LP metadata from a raw or sparse super.img file.
-/// If sparse, unsparsed to a temp file first.
+/// Only the metadata region is read (sparse images through their chunk index).
 pub fn open_super_img(path: &Path) -> FsResult<LpMetadata> {
-    let raw_data = maybe_unsparse(path)?;
-    parse_metadata(&raw_data)
+    let mut view = crate::sparse::RawView::open(path)?;
+    read_metadata(&mut view)
 }
 
-/// Read a file (up to 512 MiB of the start that contains metadata) or
-/// detect sparse and unsparse to a temporary file.
-fn maybe_unsparse(path: &Path) -> FsResult<Vec<u8>> {
-    use crate::sparse::is_sparse_image;
-    use std::io::{Read, Seek, SeekFrom};
-
-    let mut f = std::fs::File::open(path)?;
-    let mut header = [0u8; 4];
-    f.read_exact(&mut header)?;
-
-    if is_sparse_image(&header) {
-        // Partially decode sparse blocks — only need first ~1MB for LP metadata
-        f.seek(SeekFrom::Start(0))?;
-        let reader = android_sparse::Reader::new(&mut f).map_err(|e| {
-            FsError::InvalidFormat(format!("Failed to parse sparse header: {}", e))
-        })?;
-
-        // Accumulate raw data until we have enough for LP metadata
-        let mut raw = Vec::new();
-        const METADATA_LIMIT: usize = 2 * 1024 * 1024; // 2MB should be more than enough
-
-        for block_result in reader {
-            let block = block_result.map_err(|e| {
-                FsError::InvalidFormat(format!("Sparse block error: {}", e))
-            })?;
-            match block {
-                android_sparse::Block::Fill(value) => {
-                    // Fill block: repeat the 4-byte pattern for one block (4096 bytes)
-                    for _ in 0..android_sparse::Block::SIZE / 4 {
-                        raw.extend_from_slice(&value);
-                    }
-                }
-                android_sparse::Block::Raw(data) => {
-                    raw.extend_from_slice(&*data);
-                }
-                android_sparse::Block::Skip => {
-                    // Skip block: zero-fill one block
-                    raw.resize(raw.len() + android_sparse::Block::SIZE as usize, 0);
-                }
-                android_sparse::Block::Crc32(_) => {}
-            }
-            if raw.len() >= METADATA_LIMIT {
-                break;
-            }
-        }
-        Ok(raw)
-    } else {
-        // Raw image — read only the metadata region to avoid loading the full ~9GB
-        // We need: geometry (4 KiB @ 4096) + metadata slots
-        // Read the geometry first to know how much to load
-        const INITIAL_READ: u64 = 16 * 1024; // 16 KiB covers both geometry copies
-        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        let to_read = INITIAL_READ.min(file_len) as usize;
-
-        f.seek(SeekFrom::Start(0))?;
-        let mut initial = vec![0u8; to_read];
-        f.read_exact(&mut initial)?;
-
-        // Parse geometry to determine full metadata extent
-        let geom = read_geometry(&initial)?;
-        let slot_count = geom.metadata_slot_count;
-        let max_size = geom.metadata_max_size as u64;
-        let meta_end = geom.backup_metadata_offset(slot_count - 1) + max_size;
-        let meta_end = meta_end as usize;
-
-        if meta_end > initial.len() {
-            let mut full = vec![0u8; meta_end];
-            f.seek(SeekFrom::Start(0))?;
-            f.read_exact(&mut full)?;
-            Ok(full)
-        } else {
-            Ok(initial)
-        }
-    }
-}
-
-fn open_raw_file_for_metadata(path: &Path) -> FsResult<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    const INITIAL_READ: u64 = 16 * 1024;
-
-    let mut f = std::fs::File::open(path)?;
-    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let to_read = INITIAL_READ.min(file_len) as usize;
-
-    let mut initial = vec![0u8; to_read];
-    f.read_exact(&mut initial)?;
+/// Parse LP metadata from an opened raw view of a super image.
+pub fn read_metadata(view: &mut crate::sparse::RawView) -> FsResult<LpMetadata> {
+    const INITIAL_READ: u64 = 16 * 1024; // reserved block + both geometry copies
+    let len = view.len();
+    let mut initial = vec![0u8; INITIAL_READ.min(len) as usize];
+    view.read_at(0, &mut initial)?;
 
     let geom = read_geometry(&initial)?;
-    let slot_count = geom.metadata_slot_count;
-    let max_size = geom.metadata_max_size as u64;
-    let meta_end = geom.backup_metadata_offset(slot_count - 1) + max_size;
-    let meta_end = meta_end as usize;
-
-    if meta_end > initial.len() {
-        let mut full = vec![0u8; meta_end];
-        f.seek(SeekFrom::Start(0))?;
-        f.read_exact(&mut full)?;
-        Ok(full)
-    } else {
-        Ok(initial)
+    if geom.metadata_slot_count == 0 {
+        return Err(FsError::InvalidFormat("LP geometry has 0 metadata slots".into()));
     }
+    let meta_end = geom.backup_metadata_offset(geom.metadata_slot_count - 1)
+        + geom.metadata_max_size as u64;
+    if meta_end > len {
+        return Err(FsError::OutOfBounds { offset: meta_end, size: len });
+    }
+    if meta_end as usize > initial.len() {
+        let mut full = vec![0u8; meta_end as usize];
+        view.read_at(0, &mut full)?;
+        return parse_metadata(&full);
+    }
+    parse_metadata(&initial)
 }
 
 #[cfg(test)]

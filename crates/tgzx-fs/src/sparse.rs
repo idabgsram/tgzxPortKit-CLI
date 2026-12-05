@@ -209,26 +209,238 @@ pub fn merge_sparse_chunks(
     Ok(())
 }
 
-/// Convert an in-memory Android sparse image to raw bytes.
-///
-/// Accepts the complete sparse image bytes and returns the decoded raw image.
-/// Uses a temporary file because the `android-sparse` Decoder requires `Write + Seek`.
-pub fn unsparse_to_vec(sparse_data: &[u8]) -> FsResult<Vec<u8>> {
-    let base = std::env::temp_dir();
-    let tmp = base.join(format!(
-        "unsparse_tmp_{}.img",
-        std::process::id()
-    ));
-    let sparse_tmp = base.join(format!(
-        "unsparse_src_{}.img",
-        std::process::id()
-    ));
-    std::fs::write(&sparse_tmp, sparse_data).map_err(FsError::Io)?;
-    unsparse(&sparse_tmp, &tmp)?;
-    let result = std::fs::read(&tmp).map_err(FsError::Io)?;
-    let _ = std::fs::remove_file(&tmp);
-    let _ = std::fs::remove_file(&sparse_tmp);
-    Ok(result)
+#[derive(Debug, Clone, Copy)]
+enum ChunkKind {
+    /// Raw data at this offset of the sparse file.
+    Raw(u64),
+    Fill([u8; 4]),
+    DontCare,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Chunk {
+    /// First raw byte this chunk covers.
+    start: u64,
+    /// Raw bytes covered.
+    len: u64,
+    kind: ChunkKind,
+}
+
+/// Random access to the raw view of an Android sparse image, through an index of its
+/// chunks (nothing is decoded up front). DONT_CARE ranges read as zeros.
+pub struct SparseReader {
+    file: std::fs::File,
+    chunks: Vec<Chunk>,
+    raw_size: u64,
+    pos: u64,
+}
+
+impl SparseReader {
+    pub fn open(path: &Path) -> FsResult<Self> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(path)?;
+        let file_len = file.metadata()?.len();
+        let mut h = [0u8; 28];
+        file.read_exact(&mut h)?;
+        let u16_at = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+        let u32_at = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        if u32_at(&h, 0) != SPARSE_MAGIC {
+            return Err(FsError::InvalidMagic { expected: SPARSE_MAGIC, found: u32_at(&h, 0) });
+        }
+        if u16_at(&h, 4) != 1 {
+            return Err(FsError::UnsupportedFeature(format!("sparse major version {}", u16_at(&h, 4))));
+        }
+        let file_hdr = u16_at(&h, 8) as u64;
+        let chunk_hdr = u16_at(&h, 10) as u64;
+        let blk = u32_at(&h, 12) as u64;
+        let total_blks = u32_at(&h, 16) as u64;
+        let total_chunks = u32_at(&h, 20);
+        if file_hdr < 28 || chunk_hdr < 12 || blk == 0 || blk % 4 != 0 {
+            return Err(FsError::InvalidFormat("bad sparse header".into()));
+        }
+
+        let mut chunks = Vec::with_capacity(total_chunks.min(1 << 20) as usize);
+        let mut off = file_hdr;
+        let mut raw = 0u64;
+        let mut ch = [0u8; 12];
+        for i in 0..total_chunks {
+            file.seek(SeekFrom::Start(off))?;
+            file.read_exact(&mut ch).map_err(|_| {
+                FsError::InvalidFormat(format!("sparse chunk {i} header past end of file"))
+            })?;
+            let ctype = u16_at(&ch, 0);
+            let nblk = u32_at(&ch, 4) as u64;
+            let total_sz = u32_at(&ch, 8) as u64;
+            let data_off = off + chunk_hdr;
+            let len = nblk * blk;
+            let kind = match ctype {
+                0xCAC1 => {
+                    if total_sz != chunk_hdr + len || data_off + len > file_len {
+                        return Err(FsError::InvalidFormat(format!("sparse raw chunk {i} truncated or malformed")));
+                    }
+                    Some(ChunkKind::Raw(data_off))
+                }
+                0xCAC2 => {
+                    let mut v = [0u8; 4];
+                    file.seek(SeekFrom::Start(data_off))?;
+                    file.read_exact(&mut v)?;
+                    Some(ChunkKind::Fill(v))
+                }
+                0xCAC3 => Some(ChunkKind::DontCare),
+                0xCAC4 => None, // CRC32: covers no blocks
+                t => return Err(FsError::InvalidFormat(format!("unknown sparse chunk type {t:#x}"))),
+            };
+            if let Some(kind) = kind {
+                if len > 0 {
+                    chunks.push(Chunk { start: raw, len, kind });
+                }
+                raw += len;
+            }
+            off += total_sz;
+        }
+        let raw_size = total_blks * blk;
+        if raw > raw_size {
+            return Err(FsError::InvalidFormat("sparse chunks exceed the header's block count".into()));
+        }
+        if raw < raw_size {
+            chunks.push(Chunk { start: raw, len: raw_size - raw, kind: ChunkKind::DontCare });
+        }
+        Ok(Self { file, chunks, raw_size, pos: 0 })
+    }
+
+    /// Size of the raw image in bytes.
+    pub fn raw_size(&self) -> u64 {
+        self.raw_size
+    }
+
+    /// Fills `buf` from raw offset `offset`; error if that range passes the end.
+    pub fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> FsResult<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let end = offset.checked_add(buf.len() as u64).unwrap_or(u64::MAX);
+        if end > self.raw_size {
+            return Err(FsError::OutOfBounds { offset: end, size: self.raw_size });
+        }
+        let mut done = 0usize;
+        let mut idx = self.chunks.partition_point(|c| c.start + c.len <= offset);
+        while done < buf.len() {
+            let c = self.chunks[idx];
+            let at = offset + done as u64;
+            let within = at - c.start;
+            let n = ((c.len - within) as usize).min(buf.len() - done);
+            let dst = &mut buf[done..done + n];
+            match c.kind {
+                ChunkKind::Raw(foff) => {
+                    self.file.seek(SeekFrom::Start(foff + within))?;
+                    self.file.read_exact(dst)?;
+                }
+                ChunkKind::Fill(v) => {
+                    for (k, b) in dst.iter_mut().enumerate() {
+                        *b = v[((within as usize) + k) % 4];
+                    }
+                }
+                ChunkKind::DontCare => dst.fill(0),
+            }
+            done += n;
+            idx += 1;
+        }
+        Ok(())
+    }
+}
+
+impl std::io::Read for SparseReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = (self.raw_size.saturating_sub(self.pos)).min(buf.len() as u64) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        self.read_at(self.pos, &mut buf[..n]).map_err(std::io::Error::other)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for SparseReader {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.pos = seek_target(self.pos, self.raw_size, to)?;
+        Ok(self.pos)
+    }
+}
+
+fn seek_target(pos: u64, len: u64, to: std::io::SeekFrom) -> std::io::Result<u64> {
+    let t = match to {
+        std::io::SeekFrom::Start(n) => n as i128,
+        std::io::SeekFrom::End(d) => len as i128 + d as i128,
+        std::io::SeekFrom::Current(d) => pos as i128 + d as i128,
+    };
+    if t < 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before start"));
+    }
+    Ok(t as u64)
+}
+
+/// The raw contents of an image file, whether it is stored raw or Android-sparse.
+pub enum RawView {
+    Raw { file: std::fs::File, len: u64 },
+    Sparse(SparseReader),
+}
+
+impl RawView {
+    /// Opens `path`, detecting the sparse magic.
+    pub fn open(path: &Path) -> FsResult<Self> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        let mut magic = [0u8; 4];
+        let n = file.read(&mut magic)?;
+        if n == 4 && is_sparse_image(&magic) {
+            return Ok(RawView::Sparse(SparseReader::open(path)?));
+        }
+        use std::io::Seek;
+        file.rewind()?;
+        Ok(RawView::Raw { file, len })
+    }
+
+    /// Raw size in bytes.
+    pub fn len(&self) -> u64 {
+        match self {
+            RawView::Raw { len, .. } => *len,
+            RawView::Sparse(s) => s.raw_size(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Fills `buf` from raw offset `offset`; error if that range passes the end.
+    pub fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> FsResult<()> {
+        match self {
+            RawView::Raw { file, len } => {
+                use std::io::{Read, Seek, SeekFrom};
+                let end = offset + buf.len() as u64;
+                if end > *len {
+                    return Err(FsError::OutOfBounds { offset: end, size: *len });
+                }
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(buf)?;
+                Ok(())
+            }
+            RawView::Sparse(s) => s.read_at(offset, buf),
+        }
+    }
+
+    /// Copies `len` raw bytes at `offset` to `out` through a 4 MiB buffer.
+    pub fn copy_range(&mut self, offset: u64, len: u64, out: &mut dyn std::io::Write) -> FsResult<()> {
+        let mut buf = vec![0u8; (4usize << 20).min(len as usize)];
+        let mut done = 0u64;
+        while done < len {
+            let n = ((len - done) as usize).min(buf.len());
+            self.read_at(offset + done, &mut buf[..n])?;
+            out.write_all(&buf[..n])?;
+            done += n as u64;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

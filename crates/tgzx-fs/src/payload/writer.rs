@@ -403,7 +403,7 @@ fn xz_compress(input: &[u8], preset: u32) -> PayloadResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
+    
     use tempfile::TempDir;
 
     /// Round-trip: write a tiny full-OTA, parse it back via the reader,
@@ -417,7 +417,7 @@ mod tests {
         let p_data = tmp.path().join("data.img");
         let zero_bytes = vec![0u8; 16 * 1024];
         let data_bytes: Vec<u8> = (0..16 * 1024u32)
-            .map(|i| ((i ^ (i >> 5)) as u8))
+            .map(|i| (i ^ (i >> 5)) as u8)
             .collect();
         std::fs::write(&p_zero, &zero_bytes).unwrap();
         std::fs::write(&p_data, &data_bytes).unwrap();
@@ -440,11 +440,11 @@ mod tests {
         // Read back via the existing reader.
         let mut reader = super::super::PayloadReader::open(&out_path).unwrap();
         assert!(!reader.is_delta());
-        let mut zero_out = tmp.path().join("zero_out.img");
+        let zero_out = tmp.path().join("zero_out.img");
         reader
             .extract_partition("zero", &zero_out, None, |_| {})
             .unwrap();
-        let mut data_out = tmp.path().join("data_out.img");
+        let data_out = tmp.path().join("data_out.img");
         reader
             .extract_partition("data", &data_out, None, |_| {})
             .unwrap();
@@ -469,7 +469,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let img_path = tmp.path().join("mini.img");
         let img_bytes: Vec<u8> = (0..8 * 1024u32)
-            .map(|i| ((i ^ (i >> 3)) as u8))
+            .map(|i| (i ^ (i >> 3)) as u8)
             .collect();
         std::fs::write(&img_path, &img_bytes).unwrap();
 
