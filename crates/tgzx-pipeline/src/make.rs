@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::config::is_true;
 use crate::images::{build_images, build_super, find_secilc, selinux_check};
-use crate::release::{finish, new_data_format, stamp, today, wants_super, FinishOptions};
+use crate::release::{finish, new_data_format, stamp, target_slot, today, wants_super, FinishOptions};
 use crate::scripts::run_all;
 use crate::stage::{prepare, Layout};
 use crate::{io, load, PResult};
@@ -54,8 +54,9 @@ pub fn make(o: &MakeOptions, progress: &mut dyn FnMut(&str)) -> PResult<MakeRepo
     let (r, inp) = load(&o.resources, &o.rom, &o.device, &o.build_type, &inputs)?;
     let mut rep = MakeReport { sdk: r.sdk, out_dir: out.clone(), warnings: inp.warnings.clone(), ..Default::default() };
     if r.is_release() && !wants_super(&r) {
-        // a dynamic zip comes last: refuse a missing tbp key before hours of work
+        // a dynamic zip comes last: refuse a missing tbp key or a bad slot before hours of work
         new_data_format(&r, o.tbp_key.as_deref())?;
+        target_slot(&r)?;
     }
     if build.exists() {
         io(&build, std::fs::remove_dir_all(&build))?;

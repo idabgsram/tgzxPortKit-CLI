@@ -9,8 +9,8 @@ use common::*;
 use tgzx_pipeline::recipe::load;
 use tgzx_pipeline::release::{
     extract_tbp_key, finish, img2sdat, init_tbp_key, inject_tbp_key, key_fingerprint, op_list, read_tbp_key,
-    partial_zip, rebuild_from_ota, updater_script, FinishOptions, NewData, OtaPart, PartialOptions, TbpReader, TbpWriter,
-    KEY_SLOT_MAGIC,
+    partial_zip, rebuild_from_ota, updater_script, check_auto_names, FinishOptions, NewData, OtaPart, PartialOptions,
+    TargetSlot, TbpReader, TbpWriter, KEY_SLOT_MAGIC,
 };
 use tgzx_pipeline::PError;
 
@@ -93,8 +93,8 @@ fn img2sdat_refuses_a_partial_block() {
 fn op_list_adds_every_partition_to_one_group() {
     let parts = [OtaPart { name: "product".into(), size: 4096 }, OtaPart { name: "system".into(), size: 8192 }];
     assert_eq!(
-        op_list(&parts, 1 << 30),
-        "# Remove all existing dynamic partitions and groups before applying full OTA\n\
+        op_list(&parts, 1 << 30, TargetSlot::Auto),
+        "# Remove the dynamic partitions and groups of the slot being flashed (the updater picks it)\n\
          remove_all_groups\n\
          # Add group tgzx_dynamic_partitions with maximum size 1073741824\n\
          add_group tgzx_dynamic_partitions 1073741824\n\
@@ -110,29 +110,83 @@ fn op_list_adds_every_partition_to_one_group() {
 }
 
 #[test]
-fn updater_script_checks_model_and_slot_then_patches() {
-    let s = updater_script(
+fn op_list_with_an_explicit_slot_names_it() {
+    let parts = [OtaPart { name: "system".into(), size: 8192 }];
+    assert_eq!(
+        op_list(&parts, 1 << 30, TargetSlot::B),
+        "# Remove the dynamic partitions and groups of slot _b\n\
+         remove_all_groups _b\n\
+         # Add group tgzx_dynamic_partitions_b with maximum size 1073741824\n\
+         add_group tgzx_dynamic_partitions_b 1073741824\n\
+         # Add partition system_b to group tgzx_dynamic_partitions_b\n\
+         add system_b tgzx_dynamic_partitions_b\n\
+         # Grow partition system_b from 0 to 8192\n\
+         resize system_b 8192"
+    );
+    let a = op_list(&parts, 1 << 30, TargetSlot::A);
+    assert!(a.contains("remove_all_groups _a\n") && a.contains("add system_a tgzx_dynamic_partitions_a"), "{a}");
+}
+
+#[test]
+fn target_slot_values() {
+    for (v, want) in [("", TargetSlot::Auto), ("auto", TargetSlot::Auto), ("none", TargetSlot::Auto), ("A", TargetSlot::A), ("_b", TargetSlot::B), ("b", TargetSlot::B)] {
+        assert_eq!(TargetSlot::parse(v).unwrap(), want, "{v}");
+    }
+    assert!(TargetSlot::parse("c").is_err());
+    assert_eq!(TargetSlot::B.name("vendor"), "vendor_b");
+    assert_eq!(TargetSlot::Auto.name("vendor"), "vendor");
+    // a base name ending in _a/_b would read as an explicit slot: auto refuses it
+    assert!(check_auto_names(TargetSlot::Auto, &["system".to_string(), "oem_b".to_string()]).is_err());
+    assert!(check_auto_names(TargetSlot::Auto, &["system".to_string()]).is_ok());
+    assert!(check_auto_names(TargetSlot::B, &["oem_b".to_string()]).is_ok());
+}
+
+fn script(slot: TargetSlot) -> String {
+    updater_script(
         &["A75".into(), "A75 Elegance".into()],
         "rom",
         "dev",
         "05/12/2026",
         &["product".into(), "system".into()],
         "new.dat.br",
-        &[("boot.img".into(), "boot".into())],
-    );
+        &[("boot.img".into(), "boot".into()), ("lk.img".into(), "lk_a".into())],
+        slot,
+    )
+}
+
+#[test]
+fn updater_script_auto_slot_checks_model_then_patches() {
+    let s = script(TargetSlot::Auto);
     assert!(s.contains(
         "(getprop(\"ro.product.model\") == \"A75\" || getprop(\"ro.product.model\") == \"A75 Elegance\") || \
          abort(\"E3004: This package is for \\\"A75,A75 Elegance\\\" model; this is a \\\"\" + getprop(\"ro.product.model\") + \"\\\".\");"
     ), "{s}");
-    assert!(s.contains("(getprop(\"ro.boot.slot_suffix\") == \"_a\") || abort("));
+    // no "must be on slot _a" check: the updater flashes the running slot
+    assert!(!s.contains("ro.boot.slot_suffix") && !s.contains("Switch to slot"), "{s}");
+    assert!(!s.contains("get_slot_suffix") && !s.contains("Target slot"), "{s}");
     assert!(s.contains("ui_print(\"Flashing rom for dev\");"));
     assert!(s.contains("ui_print(\"Build 05/12/2026\");"));
     let upd = s.find("assert(update_dynamic_partitions(package_extract_file(\"dynamic_partitions_op_list\")));").unwrap();
     let p = s.find("block_image_update(map_partition(\"product\"), package_extract_file(\"product.transfer.list\"), \"product.new.dat.br\", \"product.patch.dat\") ||").unwrap();
     let y = s.find("block_image_update(map_partition(\"system\")").unwrap();
-    let extra = s.find("package_extract_file(\"boot.img\", \"/dev/block/by-name/boot\");").unwrap();
+    let extra = s.find("package_extract_file(\"boot.img\", block_by_name(\"boot\"));").unwrap();
     assert!(upd < p && p < y && y < extra, "order");
+    assert!(s.contains("package_extract_file(\"lk.img\", block_by_name(\"lk_a\"));"), "{s}");
+    assert!(!s.contains("/dev/block/by-name"), "{s}");
     assert!(s.ends_with("ui_print(\"Take a time to visit t.me/tgzxupdates later :D\");"));
+}
+
+#[test]
+fn updater_script_explicit_slot_names_it() {
+    let s = script(TargetSlot::B);
+    assert!(s.contains("getprop(\"ro.product.model\") == \"A75\""), "model check kept");
+    assert!(s.contains("ui_print(\"Target slot: _b (set by this package)\");"), "{s}");
+    assert!(s.contains("(get_slot_suffix() != \"\") || abort(\"E3004: This package writes slot _b of an A/B device"), "{s}");
+    assert!(!s.contains("ro.boot.slot_suffix"), "{s}");
+    assert!(s.contains("block_image_update(map_partition(\"product_b\"), package_extract_file(\"product.transfer.list\"), \"product.new.dat.br\""), "{s}");
+    assert!(s.contains("block_image_update(map_partition(\"system_b\")"), "{s}");
+    assert!(s.contains("package_extract_file(\"boot.img\", block_by_name(\"boot_b\"));"), "{s}");
+    assert!(s.contains("package_extract_file(\"lk.img\", block_by_name(\"lk_a\"));"), "explicit extra kept: {s}");
 }
 
 const REL_DEV: &str = "DEVICE_BUILD_OUTPUT=dynamic_zip\nDEVICE_ASSERT_MODEL=A75\nDEVICE_SUPER_SIZE=268435456\n";
@@ -312,8 +366,10 @@ fn release_dynamic_zip_package() {
     let ops = String::from_utf8(zip_read(&z, "dynamic_partitions_op_list")).unwrap();
     assert!(ops.find("add product ").unwrap() < ops.find("add system ").unwrap(), "super order");
     assert!(ops.contains(&format!("resize system {}", 6 * BS)));
+    assert!(ops.contains("remove_all_groups\n") && ops.contains("add system tgzx_dynamic_partitions\n"), "auto: {ops}");
     let us = String::from_utf8(zip_read(&z, "META-INF/com/google/android/updater-script")).unwrap();
-    assert!(us.contains("package_extract_file(\"boot.img\", \"/dev/block/by-name/boot\");"));
+    assert!(us.contains("package_extract_file(\"boot.img\", block_by_name(\"boot\"));"));
+    assert!(!us.contains("ro.boot.slot_suffix"), "{us}");
     assert!(!out.join("rom_dev_out").exists() && !out.join("ota").exists(), "staging dir removed");
 }
 
@@ -579,6 +635,28 @@ fn partial_zip_writes_one_partition_of_a_slot() {
 }
 
 #[test]
+fn release_target_slot_b_writes_explicit_names() {
+    let t = tempfile::tempdir().unwrap();
+    let (r, imgs, out) = release_fixture(t.path(), &format!("{REL_DEV}DEVICE_RELEASE_TARGET_SLOT=b\n"), "release");
+    finish(&r, &imgs, &out, &opts(t.path())).unwrap();
+    let z = out.join("rom_dev_release_ota.zip");
+    let ops = String::from_utf8(zip_read(&z, "dynamic_partitions_op_list")).unwrap();
+    assert!(ops.contains("remove_all_groups _b\n") && ops.contains("add system_b tgzx_dynamic_partitions_b\n"), "{ops}");
+    let us = String::from_utf8(zip_read(&z, "META-INF/com/google/android/updater-script")).unwrap();
+    assert!(us.contains("map_partition(\"system_b\")") && us.contains("Target slot: _b"), "{us}");
+}
+
+#[test]
+fn release_target_slot_bad_value_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let (r, imgs, out) = release_fixture(t.path(), &format!("{REL_DEV}DEVICE_RELEASE_TARGET_SLOT=c\n"), "release");
+    match finish(&r, &imgs, &out, &opts(t.path())) {
+        Err(PError::Config(m)) => assert!(m.contains("DEVICE_RELEASE_TARGET_SLOT"), "{m}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+#[test]
 fn partial_zip_br_and_no_slot() {
     let t = tempfile::tempdir().unwrap();
     let (mut o, _) = partial_opts(t.path(), NewData::Br);
@@ -587,5 +665,7 @@ fn partial_zip_br_and_no_slot() {
     partial_zip(&o, &z, &t.path().join("stage")).unwrap();
     let us = String::from_utf8(zip_read(&z, "META-INF/com/google/android/updater-script")).unwrap();
     assert!(us.contains("map_logical_partition(\"vendor\")") && us.contains("\"vendor.new.dat.br\""), "{us}");
+    assert!(us.contains("ui_print(\"Checking vendor of the current slot (\" + get_slot_suffix() + \")...\");"), "{us}");
+    assert!(!us.contains("vendor_b") && !us.contains("slot_suffix\")"), "{us}");
     assert_eq!(zip_read(&z, "META-INF/com/google/android/update-binary"), updater_template());
 }

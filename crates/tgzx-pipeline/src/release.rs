@@ -226,6 +226,71 @@ impl<R: Read> Read for TbpReader<R> {
     }
 }
 
+/// Slot a zip writes. `Auto` writes names without slot suffix and lets our updater pick the
+/// running slot (A/B) or no slot (non-A/B); `A`/`B` write explicit `_a`/`_b` names, which
+/// the updater uses as they are on any slot. Rules: the updater README, "Slots".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TargetSlot {
+    #[default]
+    Auto,
+    A,
+    B,
+}
+
+impl TargetSlot {
+    /// `auto` (also `none` and empty), `a`/`_a`, `b`/`_b`, any case.
+    pub fn parse(v: &str) -> PResult<Self> {
+        match v.trim().to_lowercase().as_str() {
+            "" | "auto" | "none" => Ok(Self::Auto),
+            "a" | "_a" => Ok(Self::A),
+            "b" | "_b" => Ok(Self::B),
+            other => Err(PError::Config(format!("target slot {other:?}: expected auto, a or b"))),
+        }
+    }
+
+    /// `""` for auto, else `_a`/`_b`.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Auto => "",
+            Self::A => "_a",
+            Self::B => "_b",
+        }
+    }
+
+    /// `name` as the zip writes it: unchanged in auto, else with the explicit suffix
+    /// (also when `name` itself already ends in `_a`/`_b`: that is part of the base name).
+    pub fn name(self, name: &str) -> String {
+        format!("{name}{}", self.suffix())
+    }
+}
+
+/// True when `name` ends in `_a`/`_b` (longer than 2 characters), the updater's rule for
+/// an explicit slot name.
+pub fn has_slot_suffix(name: &str) -> bool {
+    name.len() > 2 && (name.ends_with("_a") || name.ends_with("_b"))
+}
+
+/// In auto mode a base name that ends in `_a`/`_b` would be taken as an explicit slot by the
+/// updater; such zips must name the slot.
+pub fn check_auto_names<'a>(slot: TargetSlot, names: impl IntoIterator<Item = &'a String>) -> PResult<()> {
+    if slot != TargetSlot::Auto {
+        return Ok(());
+    }
+    let bad: Vec<&String> = names.into_iter().filter(|n| has_slot_suffix(n)).collect();
+    if bad.is_empty() {
+        return Ok(());
+    }
+    Err(PError::Config(format!(
+        "partition name(s) {bad:?} end in _a/_b, which the updater reads as an explicit slot; set the target slot (a or b)"
+    )))
+}
+
+/// `DEVICE_RELEASE_TARGET_SLOT` (`auto` when unset).
+pub fn target_slot(r: &Recipe) -> PResult<TargetSlot> {
+    TargetSlot::parse(r.device_cfg.get("DEVICE_RELEASE_TARGET_SLOT").map(String::as_str).unwrap_or(""))
+        .map_err(|e| PError::Config(format!("DEVICE_RELEASE_TARGET_SLOT: {e}")))
+}
+
 /// A partition of a dynamic zip: name without slot suffix, image size.
 #[derive(Debug, Clone)]
 pub struct OtaPart {
@@ -467,28 +532,43 @@ pub fn rebuild_from_ota(zip: &Path, part: &str, key: Option<&[u8; 32]>, out: &Pa
     Ok(())
 }
 
-/// `dynamic_partitions_op_list`: drop all groups, one group of `super_size`, every
-/// partition added and grown to its image size.
-pub fn op_list(parts: &[OtaPart], super_size: u64) -> String {
-    let mut v = vec![
-        "# Remove all existing dynamic partitions and groups before applying full OTA".to_string(),
-        "remove_all_groups".into(),
-        format!("# Add group {DYNAMIC_GROUP} with maximum size {super_size}"),
-        format!("add_group {DYNAMIC_GROUP} {super_size}"),
-    ];
+/// `dynamic_partitions_op_list`: drop all groups of the slot, one group of `super_size`,
+/// every partition added and grown to its image size. In auto mode names carry no slot
+/// suffix: our updater adds the running one and `remove_all_groups` then removes only that
+/// slot's groups and partitions (on A/B); with an explicit slot the names carry it and
+/// `remove_all_groups _a|_b` names the slot.
+pub fn op_list(parts: &[OtaPart], super_size: u64, slot: TargetSlot) -> String {
+    let group = slot.name(DYNAMIC_GROUP);
+    let mut v = match slot {
+        TargetSlot::Auto => vec![
+            "# Remove the dynamic partitions and groups of the slot being flashed (the updater picks it)".to_string(),
+            "remove_all_groups".into(),
+        ],
+        _ => vec![
+            format!("# Remove the dynamic partitions and groups of slot {}", slot.suffix()),
+            format!("remove_all_groups {}", slot.suffix()),
+        ],
+    };
+    v.push(format!("# Add group {group} with maximum size {super_size}"));
+    v.push(format!("add_group {group} {super_size}"));
     for p in parts {
-        v.push(format!("# Add partition {} to group {DYNAMIC_GROUP}", p.name));
-        v.push(format!("add {} {DYNAMIC_GROUP}", p.name));
-        v.push(format!("# Grow partition {} from 0 to {}", p.name, p.size));
-        v.push(format!("resize {} {}", p.name, p.size));
+        let name = slot.name(&p.name);
+        v.push(format!("# Add partition {name} to group {group}"));
+        v.push(format!("add {name} {group}"));
+        v.push(format!("# Grow partition {name} from 0 to {}", p.size));
+        v.push(format!("resize {name} {}", p.size));
     }
     v.join("\n")
 }
 
-/// The old engine's updater script: banner, model and slot checks, dynamic partition
-/// update, one block_image_update per partition, then `extras` (`(file, partition)`)
-/// written raw to `/dev/block/by-name/<partition>`.
+/// The old engine's updater script: banner, model check, dynamic partition update, one
+/// block_image_update per partition, then `extras` (`(file, partition)`) written raw to the
+/// partition's by-name device (`block_by_name()`).
 /// `new_data_suffix` names each partition's new data `<p>.<suffix>`.
+/// `slot`: in auto mode the updater flashes the running slot (no slot check; names without
+/// suffix); with an explicit slot the names carry it and the script checks that the device
+/// is A/B. Extras that already end in `_a`/`_b` are written as named.
+#[allow(clippy::too_many_arguments)]
 pub fn updater_script(
     models: &[String],
     rom: &str,
@@ -497,6 +577,7 @@ pub fn updater_script(
     parts: &[String],
     new_data_suffix: &str,
     extras: &[(String, String)],
+    slot: TargetSlot,
 ) -> String {
     let conds: Vec<String> = models.iter().map(|m| format!("getprop(\"ro.product.model\") == \"{m}\"")).collect();
     let assert_line = format!(
@@ -525,7 +606,13 @@ pub fn updater_script(
     .map(|s| s.to_string())
     .collect();
     v.push(assert_line);
-    v.push("(getprop(\"ro.boot.slot_suffix\") == \"_a\") || abort(\"E3004: You're on slot \\\"\" + getprop(\"ro.boot.slot_suffix\") + \"\\\". Switch to slot _a first and flash again\");".into());
+    if slot != TargetSlot::Auto {
+        let sfx = slot.suffix();
+        v.push(format!("ui_print(\"Target slot: {sfx} (set by this package)\");"));
+        v.push(format!(
+            "(get_slot_suffix() != \"\") || abort(\"E3004: This package writes slot {sfx} of an A/B device; this device has no slots.\");"
+        ));
+    }
     v.push(format!("ui_print(\"Flashing {rom} for {device}\");"));
     v.push("ui_print(\"This Port made using Guzram's tgzxPortKit tool\");".into());
     v.push(format!("ui_print(\"Build {date}\");"));
@@ -543,14 +630,16 @@ pub fn updater_script(
         v.push(format!("ui_print(\"Patching {p} image unconditionally...\");"));
         v.push("show_progress(0.100000, 0);".into());
         v.push(format!(
-            "block_image_update(map_partition(\"{p}\"), package_extract_file(\"{p}.transfer.list\"), \"{p}.{new_data_suffix}\", \"{p}.patch.dat\") ||"
+            "block_image_update(map_partition(\"{}\"), package_extract_file(\"{p}.transfer.list\"), \"{p}.{new_data_suffix}\", \"{p}.patch.dat\") ||",
+            slot.name(p)
         ));
         v.push(format!("  abort(\"E1001: Failed to update {p} image.\");"));
     }
     v.extend(["".into(), "# Additional Files".into(), "".into()]);
     for (file, part) in extras {
-        v.push(format!("ui_print(\"Patching {part} image unconditionally...\");"));
-        v.push(format!("package_extract_file(\"{file}\", \"/dev/block/by-name/{part}\");"));
+        let target = if has_slot_suffix(part) { part.clone() } else { slot.name(part) };
+        v.push(format!("ui_print(\"Patching {target} image unconditionally...\");"));
+        v.push(format!("package_extract_file(\"{file}\", block_by_name(\"{target}\"));"));
     }
     v.push("ui_print(\"================================\");".into());
     v.push("ui_print(\"Flash done! Enjooy\");".into());
@@ -569,7 +658,8 @@ pub struct PartialOptions {
     pub label: String,
     /// Build date, `dd/mm/yyyy`.
     pub date: String,
-    /// Slot suffix of the target partitions (`_a`, `_b`, or empty for non-A/B).
+    /// Slot suffix of the target partitions: `_a`, `_b`, or empty for auto (the updater
+    /// writes the running slot's partitions, or the only ones on non-A/B).
     pub slot: String,
     /// Partition name (no suffix) and its raw image.
     pub parts: Vec<(String, PathBuf)>,
@@ -579,9 +669,10 @@ pub struct PartialOptions {
 }
 
 /// Updater script of a partial zip: banner and model check, then per partition a size
-/// check of the existing logical partition `<p><slot>` (mapped by its full name, so the
-/// running slot does not matter) and a block_image_update into it. No dynamic partition
-/// update, no slot check, no raw by-name writes.
+/// check of the existing logical partition `<p><slot>` and a block_image_update into it.
+/// With a slot the full name is mapped, so the running slot does not matter; without one
+/// the updater maps the running slot's partition. No dynamic partition update, no slot
+/// check, no raw by-name writes.
 pub fn partial_updater_script(o: &PartialOptions, sizes: &[u64]) -> String {
     let conds: Vec<String> = o.models.iter().map(|m| format!("getprop(\"ro.product.model\") == \"{m}\"")).collect();
     let mut v = vec![
@@ -600,7 +691,11 @@ pub fn partial_updater_script(o: &PartialOptions, sizes: &[u64]) -> String {
         let full = format!("{p}{}", o.slot);
         let nd = o.fmt.file_name(p);
         v.push(String::new());
-        v.push(format!("ui_print(\"Checking {full}...\");"));
+        if o.slot.is_empty() {
+            v.push(format!("ui_print(\"Checking {p} of the current slot (\" + get_slot_suffix() + \")...\");"));
+        } else {
+            v.push(format!("ui_print(\"Checking {full}...\");"));
+        }
         v.push(format!(
             "!less_than_int(block_device_size(map_logical_partition(\"{full}\")), \"{size}\") || abort(\"E3005: {full} is smaller than the {size}-byte image\");"
         ));
@@ -729,6 +824,8 @@ pub fn parse_new_data_format(value: Option<&str>, key: Option<&Path>) -> PResult
 
 fn dynamic_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &FinishOptions) -> PResult<(PathBuf, String)> {
     let fmt = new_data_format(r, o.tbp_key.as_deref())?;
+    let slot = target_slot(r)?;
+    check_auto_names(slot, images.keys())?;
     let super_size: u64 = r
         .device_cfg
         .get("DEVICE_SUPER_SIZE")
@@ -777,12 +874,12 @@ fn dynamic_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &F
         .map(|m| m.split(',').map(|x| x.trim().to_string()).collect())
         .unwrap_or_else(|| vec![String::new()]);
     let suffix = fmt.file_name("").trim_start_matches('.').to_string();
-    let script = updater_script(&models, &r.rom, &r.device, &o.date, &names, &suffix, &extras);
+    let script = updater_script(&models, &r.rom, &r.device, &o.date, &names, &suffix, &extras, slot);
     let us = stage.join("META-INF/com/google/android/updater-script");
     io(&us, std::fs::create_dir_all(us.parent().unwrap()))?;
     io(&us, std::fs::write(&us, script))?;
     let ol = stage.join("dynamic_partitions_op_list");
-    io(&ol, std::fs::write(&ol, op_list(&parts, super_size)))?;
+    io(&ol, std::fs::write(&ol, op_list(&parts, super_size, slot)))?;
     let zip = out.join(format!("{}_ota.zip", o.project));
     zip_dir(&stage, &zip)?;
     io(&stage, std::fs::remove_dir_all(&stage))?;

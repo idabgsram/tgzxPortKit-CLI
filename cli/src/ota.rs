@@ -1,4 +1,5 @@
-//! `tgzx ota-zip`: a zip that rewrites only some logical partitions of one slot.
+//! `tgzx ota-zip`: a zip that rewrites only some logical partitions of one slot (by default
+//! the slot the device runs when it is flashed; our updater detects it).
 
 use std::path::PathBuf;
 
@@ -6,7 +7,8 @@ use anyhow::{anyhow, bail, Result};
 use clap::Args;
 use tgzx_pipeline::config::read_config;
 use tgzx_pipeline::release::{
-    default_tbp_key_path, key_fingerprint, parse_new_data_format, partial_zip, today, NewData, PartialOptions,
+    default_tbp_key_path, has_slot_suffix, key_fingerprint, parse_new_data_format, partial_zip, today, NewData,
+    PartialOptions, TargetSlot,
 };
 
 #[derive(Args)]
@@ -17,8 +19,10 @@ pub struct OtaZipArgs {
     /// Partition to write and its raw image, NAME=IMAGE (repeatable), e.g. vendor=vendor.img
     #[arg(long = "only", required = true, value_name = "NAME=IMAGE")]
     only: Vec<String>,
-    /// Slot of the existing logical partitions to write: a, b, or none (non-A/B)
-    #[arg(long)]
+    /// Slot of the existing logical partitions to write: auto (default: the slot running when
+    /// the zip is flashed, or no slot on non-A/B; the updater decides), a or b (explicit
+    /// names, any running slot). `none` means auto.
+    #[arg(long, default_value = "auto")]
     slot: String,
     /// Output zip
     #[arg(short, long)]
@@ -55,16 +59,11 @@ pub fn run(a: OtaZipArgs, json_out: bool) -> Result<()> {
     if models.is_empty() {
         bail!("{}: DEVICE_ASSERT_MODEL is empty", cfg_path.display());
     }
-    let slot = match a.slot.to_lowercase().as_str() {
-        "a" | "_a" => "_a".to_string(),
-        "b" | "_b" => "_b".to_string(),
-        "none" | "" => String::new(),
-        s => bail!("--slot {s}: expected a, b or none"),
-    };
+    let slot = TargetSlot::parse(&a.slot).map_err(|_| anyhow!("--slot {}: expected auto, a or b", a.slot))?;
     let mut parts = Vec::new();
     for o in &a.only {
         let (n, img) = o.split_once('=').ok_or_else(|| anyhow!("--only {o}: expected NAME=IMAGE"))?;
-        if n.is_empty() || n.contains('/') || n.ends_with("_a") || n.ends_with("_b") {
+        if n.is_empty() || n.contains('/') || has_slot_suffix(n) {
             bail!("--only {o}: give the partition name without slot suffix");
         }
         parts.push((n.to_string(), PathBuf::from(img)));
@@ -73,12 +72,13 @@ pub fn run(a: OtaZipArgs, json_out: bool) -> Result<()> {
     let format = a.format.as_deref().or(cfg.get("DEVICE_RELEASE_NEW_DATA_FORMAT").map(String::as_str));
     let fmt = parse_new_data_format(format, key.as_deref())?;
     let updater = resources.join("common/global/release/dynamic_zip/META-INF/com/google/android/update-binary");
-    let names: Vec<String> = parts.iter().map(|(p, _)| format!("{p}{slot}")).collect();
+    let names: Vec<String> = parts.iter().map(|(p, _)| slot.name(p)).collect();
+    let target = if slot == TargetSlot::Auto { " (current slot)" } else { "" };
     let o = PartialOptions {
         models,
-        label: format!("{} for {}", names.join(", "), a.device),
+        label: format!("{}{target} for {}", names.join(", "), a.device),
         date: today(),
-        slot,
+        slot: slot.suffix().to_string(),
         parts,
         fmt: fmt.clone(),
         updater,
@@ -91,9 +91,13 @@ pub fn run(a: OtaZipArgs, json_out: bool) -> Result<()> {
     };
     let size = std::fs::metadata(&a.out)?.len();
     if json_out {
-        println!("{}", serde_json::json!({ "zip": a.out, "bytes": size, "partitions": names, "new_data": nd }));
+        let slot_json = if slot == TargetSlot::Auto { "auto" } else { slot.suffix() };
+        println!(
+            "{}",
+            serde_json::json!({ "zip": a.out, "bytes": size, "partitions": names, "slot": slot_json, "new_data": nd })
+        );
     } else {
-        println!("{}: {} bytes, writes {} ({nd})", a.out.display(), size, names.join(", "));
+        println!("{}: {} bytes, writes {}{target} ({nd})", a.out.display(), size, names.join(", "));
     }
     Ok(())
 }

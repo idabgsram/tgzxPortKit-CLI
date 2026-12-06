@@ -354,3 +354,61 @@ fn ota_zip_writes_one_slot_partition() {
         .arg(format!("--only=vendor={}", img.display())).output().unwrap();
     assert_eq!(bad.status.code(), Some(1));
 }
+
+fn zip_text(z: &Path, name: &str) -> String {
+    use std::io::Read;
+    let mut a = zip::ZipArchive::new(std::fs::File::open(z).unwrap()).unwrap();
+    let mut s = String::new();
+    a.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+    s
+}
+
+/// ota-zip fixture: resources with device `dev` (br format, no key needed) and a vendor image.
+fn ota_fixture(t: &Path) -> (PathBuf, PathBuf) {
+    let res = t.join("res");
+    let dev = res.join("base_devices/sdk36/dev");
+    std::fs::create_dir_all(&dev).unwrap();
+    std::fs::write(dev.join("config"), "DEVICE_ASSERT_MODEL=A75\nDEVICE_RELEASE_NEW_DATA_FORMAT=br\n").unwrap();
+    let ub = res.join("common/global/release/dynamic_zip/META-INF/com/google/android/update-binary");
+    std::fs::create_dir_all(ub.parent().unwrap()).unwrap();
+    std::fs::write(&ub, b"ELF").unwrap();
+    let img = t.join("vendor.img");
+    std::fs::write(&img, vec![7u8; 8192]).unwrap();
+    (res, img)
+}
+
+#[test]
+fn ota_zip_auto_slot_leaves_the_slot_to_the_updater() {
+    let t = tempfile::tempdir().unwrap();
+    let (res, img) = ota_fixture(t.path());
+    let script = |slot: Option<&str>| {
+        let z = t.path().join(format!("v_{}.zip", slot.unwrap_or("default")));
+        let mut c = tgzx();
+        c.args(["--json", "ota-zip", "dev", "-o"]).arg(&z).arg("--resources").arg(&res);
+        c.arg(format!("--only=vendor={}", img.display()));
+        if let Some(s) = slot {
+            c.args(["--slot", s]);
+        }
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        (String::from_utf8_lossy(&o.stdout).to_string(), zip_text(&z, "META-INF/com/google/android/updater-script"))
+    };
+    for slot in [None, Some("auto"), Some("none")] {
+        let (out, us) = script(slot);
+        assert!(out.contains("\"slot\":\"auto\"") && out.contains("\"vendor\""), "{out}");
+        assert!(us.contains("map_logical_partition(\"vendor\")"), "{us}");
+        assert!(!us.contains("vendor_a") && !us.contains("vendor_b"), "{us}");
+        assert!(us.contains("of the current slot"), "{us}");
+        assert!(us.contains("getprop(\"ro.product.model\") == \"A75\""), "model check: {us}");
+    }
+    for (slot, full) in [("a", "vendor_a"), ("b", "vendor_b")] {
+        let (out, us) = script(Some(slot));
+        assert!(out.contains(&format!("\"{full}\"")), "{out}");
+        assert!(us.contains(&format!("block_image_update(map_logical_partition(\"{full}\")")), "{us}");
+        assert!(!us.contains("current slot"), "{us}");
+    }
+    // a base name ending in _a/_b is refused (it would read as an explicit slot)
+    let bad = tgzx().args(["ota-zip", "dev", "-o"]).arg(t.path().join("x.zip")).arg("--resources").arg(&res)
+        .arg(format!("--only=vendor_b={}", img.display())).output().unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+}

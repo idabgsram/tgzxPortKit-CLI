@@ -19,4 +19,5 @@ tgzx-pipeline = { path = "../crates/tgzx-pipeline" }
 tempfile = "3"
 
 [dev-dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
 tempfile = "3"
