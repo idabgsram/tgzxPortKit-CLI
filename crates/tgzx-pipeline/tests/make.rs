@@ -18,6 +18,7 @@ fn opts(t: &std::path::Path, res: std::path::PathBuf) -> MakeOptions {
         work: t.join("work"),
         tools: t.join("tools"),
         keep_work: false,
+        tbp_key: None,
     }
 }
 
@@ -76,4 +77,44 @@ fn selinux_missing_policy_files_is_a_warning_even_with_secilc() {
     write(&fake, "");
     let w = selinux_check(&i, &l, &work.join("logs"), Some(&fake)).unwrap();
     assert!(w.unwrap().contains("files missing"));
+}
+
+/// A release build of the fixture: EROFS images, no super (dynamic_zip only), post-build
+/// scripts, and a flashable zip whose tbp data rebuilds each image exactly.
+#[test]
+fn make_release_builds_the_dynamic_zip() {
+    let t = tempfile::tempdir().unwrap();
+    let dev = format!(
+        "{}DEVICE_BUILD_OUTPUT=dynamic_zip\nDEVICE_ASSERT_MODEL=A75\n",
+        DEV_CFG.replace("DEVICE_SUPER_SIZE=67108864", "DEVICE_SUPER_SIZE=1073741824")
+    );
+    let res = recipe(t.path(), SRC_CFG, &dev);
+    let mut ub = b"ELF".to_vec();
+    ub.extend_from_slice(tgzx_pipeline::release::KEY_SLOT_MAGIC);
+    ub.extend_from_slice(&[0u8; 68]);
+    write(&res.join("common/global/release/dynamic_zip/META-INF/com/google/android/update-binary"), "");
+    std::fs::write(res.join("common/global/release/dynamic_zip/META-INF/com/google/android/update-binary"), ub).unwrap();
+    write(&res.join("base_devices/sdk36/dev/post-build.sh"), "echo $4 > $1/$2/post.txt\n");
+    let key = t.path().join("keys/tbp.key");
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    std::fs::write(&key, [9u8; 32]).unwrap();
+    let mut o = opts(t.path(), res);
+    o.build_type = "release".into();
+    o.tbp_key = Some(key);
+    let rep = make(&o, &mut |_| {}).unwrap();
+    assert!(rep.super_img.is_none(), "dynamic_zip release ships no super");
+    assert_eq!(rep.post_scripts, 1);
+    assert_eq!(std::fs::read_to_string(rep.out_dir.join("post.txt")).unwrap().trim(), "release");
+    assert_eq!(rep.packages.len(), 1);
+    let z = &rep.packages[0];
+    let zn = z.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(zn.starts_with("rom_") && zn.ends_with("_dev_release_ota.zip"), "{zn}");
+    assert!(rep.new_data.as_deref().unwrap().starts_with("tbp (key "));
+    for (p, img) in &rep.images {
+        let head = std::fs::read(img).unwrap();
+        assert_eq!(&head[1024..1028], &[0xe2, 0xe1, 0xf5, 0xe0], "{p} is EROFS");
+        let back = t.path().join(format!("{p}.back"));
+        tgzx_pipeline::release::rebuild_from_ota(z, p, Some(&[9u8; 32]), &back).unwrap();
+        assert_eq!(std::fs::read(&back).unwrap(), head, "{p} round trip");
+    }
 }

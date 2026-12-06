@@ -3,11 +3,12 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::config::{is_true, list};
+use crate::config::is_true;
 use crate::images::{build_images, build_super, find_secilc, selinux_check};
+use crate::release::{finish, new_data_format, stamp, today, wants_super, FinishOptions};
 use crate::scripts::run_all;
 use crate::stage::{prepare, Layout};
-use crate::{io, load, PError, PResult};
+use crate::{io, load, PResult};
 
 #[derive(Debug, Clone)]
 pub struct MakeOptions {
@@ -21,6 +22,8 @@ pub struct MakeOptions {
     pub tools: PathBuf,
     /// Keep the partition workspaces after a successful build.
     pub keep_work: bool,
+    /// Key file for `tbp` release new data (`TGZX_TBP_KEY`); see [`FinishOptions`].
+    pub tbp_key: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -30,6 +33,12 @@ pub struct MakeReport {
     pub images: BTreeMap<String, PathBuf>,
     pub super_img: Option<PathBuf>,
     pub scripts: usize,
+    /// Post-build scripts that ran.
+    pub post_scripts: usize,
+    /// Release packages written (zips).
+    pub packages: Vec<PathBuf>,
+    /// New-data format of the dynamic zip, if one was written.
+    pub new_data: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -44,16 +53,9 @@ pub fn make(o: &MakeOptions, progress: &mut dyn FnMut(&str)) -> PResult<MakeRepo
     progress("loading recipes and partition images");
     let (r, inp) = load(&o.resources, &o.rom, &o.device, &o.build_type, &inputs)?;
     let mut rep = MakeReport { sdk: r.sdk, out_dir: out.clone(), warnings: inp.warnings.clone(), ..Default::default() };
-    if r.is_release() {
-        let outputs = list(&r.device_cfg, "DEVICE_BUILD_OUTPUT");
-        if outputs.iter().any(|x| x == "dynamic_zip" || x == "super_zip") {
-            return Err(PError::Config("release zip packages are not supported yet".into()));
-        }
-    }
-    for f in [r.source_dir.join(format!("post-build.{}.sh", r.device)), r.device_dir.join("post-build.sh")] {
-        if f.is_file() {
-            return Err(PError::Config(format!("{}: post-build scripts are not supported yet", f.display())));
-        }
+    if r.is_release() && !wants_super(&r) {
+        // a dynamic zip comes last: refuse a missing tbp key before hours of work
+        new_data_format(&r, o.tbp_key.as_deref())?;
     }
     if build.exists() {
         io(&build, std::fs::remove_dir_all(&build))?;
@@ -79,12 +81,24 @@ pub fn make(o: &MakeOptions, progress: &mut dyn FnMut(&str)) -> PResult<MakeRepo
         io(&out, std::fs::remove_dir_all(&out))?;
     }
     rep.images = build_images(&r, &inp, &l, &out.join("images"))?;
-    if is_true(&r.device_cfg, "DEVICE_SUPER_IMAGE") {
+    if is_true(&r.device_cfg, "DEVICE_SUPER_IMAGE") && wants_super(&r) {
         progress("building super image");
         let s = out.join("super.img");
         build_super(&r, &rep.images, &s)?;
         rep.super_img = Some(s);
     }
+    progress("post-build scripts and release packages");
+    let fo = FinishOptions {
+        tools: o.tools.clone(),
+        date: today(),
+        project: format!("{}_{}_{}_{}", o.rom, stamp(), o.device, o.build_type),
+        tbp_key: o.tbp_key.clone(),
+    };
+    let fin = finish(&r, &rep.images, &out, &fo)?;
+    rep.post_scripts = fin.scripts;
+    rep.packages = fin.packages;
+    rep.new_data = fin.new_data;
+    rep.warnings.extend(fin.warnings);
     if !o.keep_work {
         io(&build, std::fs::remove_dir_all(&build))?;
     }

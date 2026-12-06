@@ -28,6 +28,10 @@ pub struct MakeArgs {
     /// Keep the partition workspaces after the build
     #[arg(long)]
     keep_work: bool,
+    /// Key for tbp release new data (default: $TGZX_TBP_KEY, else ~/.config/tgzx/tbp.key;
+    /// create it with `tgzx key init`)
+    #[arg(long)]
+    tbp_key: Option<PathBuf>,
 }
 
 fn go_arch() -> &'static str {
@@ -47,6 +51,7 @@ pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
     let tools = a.tools.unwrap_or_else(|| resources.join("..").join("tools").join(std::env::consts::OS).join(go_arch()));
     std::fs::create_dir_all(&a.work)?;
     let work = std::fs::canonicalize(&a.work)?;
+    let tbp_key = a.tbp_key.or_else(tgzx_pipeline::release::default_tbp_key_path);
     let o = MakeOptions {
         resources,
         rom: a.rom,
@@ -55,6 +60,7 @@ pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
         work,
         tools,
         keep_work: a.keep_work,
+        tbp_key,
     };
     let t0 = std::time::Instant::now();
     let rep = make(&o, &mut |s| eprintln!("[{:>5}s] {s}", t0.elapsed().as_secs()))?;
@@ -65,6 +71,9 @@ pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
             "images": rep.images,
             "super": rep.super_img,
             "scripts": rep.scripts,
+            "post_build_scripts": rep.post_scripts,
+            "packages": rep.packages,
+            "new_data": rep.new_data,
             "warnings": rep.warnings,
             "seconds": t0.elapsed().as_secs(),
         });
@@ -78,6 +87,12 @@ pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
         }
         if let Some(s) = &rep.super_img {
             println!("super: {}", s.display());
+        }
+        for z in &rep.packages {
+            println!("package: {}", z.display());
+        }
+        if let Some(n) = &rep.new_data {
+            println!("new data: {n}");
         }
         println!("done in {}s ({} scripts, {} warnings)", t0.elapsed().as_secs(), rep.scripts, rep.warnings.len());
     }
