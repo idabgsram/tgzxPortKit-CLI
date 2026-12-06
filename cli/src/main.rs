@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 
+mod key;
 mod make;
 mod sh;
 mod utils;
@@ -25,6 +26,11 @@ enum Command {
     Sh(sh::ShArgs),
     /// Build a source ROM for a target device
     Make(make::MakeArgs),
+    /// Your key for encrypted (tbp) release zips
+    Key {
+        #[command(subcommand)]
+        cmd: key::KeyCommand,
+    },
 }
 
 fn main() {
@@ -32,6 +38,7 @@ fn main() {
     let r = match cli.command {
         Command::Utils { tool } => utils::run(tool, cli.json),
         Command::Make(a) => make::run(a, cli.json),
+        Command::Key { cmd } => key::run(cmd, cli.json),
         Command::Sh(a) => match sh::run(a, cli.json) {
             Ok(0) => Ok(()),
             Ok(code) => std::process::exit(code),

@@ -285,3 +285,35 @@ fn lpmake_super_name_is_reported_by_info() {
     assert_eq!(v["super_name"], "super_b");
     assert_eq!(names(&v), ["system_b"]);
 }
+
+#[test]
+fn key_init_show_and_force() {
+    let t = tempfile::tempdir().unwrap();
+    let k = t.path().join("cfg/tbp.key");
+    let run = |args: &[&str]| tgzx().args(args).env("TGZX_TBP_KEY", &k).output().unwrap();
+    let show = run(&["key", "show"]);
+    assert_eq!(show.status.code(), Some(1), "no key yet");
+    assert!(String::from_utf8_lossy(&show.stderr).contains("tgzx key init"));
+    let init = run(&["key", "init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let key = std::fs::read(&k).unwrap();
+    assert_eq!(key.len(), 32);
+    let fp = String::from_utf8(run(&["key", "show"]).stdout).unwrap();
+    let fp = fp.trim().rsplit(' ').next().unwrap().to_string();
+    assert_eq!(fp.len(), 8, "{fp}");
+    assert!(String::from_utf8_lossy(&init.stdout).contains(&fp));
+    let again = run(&["key", "init"]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&again.stderr).contains("--force"));
+    assert_eq!(std::fs::read(&k).unwrap(), key, "kept");
+    let forced = run(&["key", "init", "--force"]);
+    assert!(forced.status.success());
+    assert!(String::from_utf8_lossy(&forced.stderr).contains("old updater"), "warns about old zips");
+    assert_ne!(std::fs::read(&k).unwrap(), key);
+    // never the key bytes: the outputs hold only the 8-hex fingerprint
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    for o in [&init, &forced] {
+        let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(!all.contains(&hex[..16]));
+    }
+}
