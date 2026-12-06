@@ -19,8 +19,212 @@ pub const DYNAMIC_GROUP: &str = "tgzx_dynamic_partitions";
 pub const BLOCK: usize = 4096;
 /// Most blocks one `new` command writes (recovery shows progress per command).
 pub const NEW_CHUNK: usize = 1024;
-/// Name the old engine gives the brotli-compressed `new.dat` (`<p>.image.7z`).
-pub const NEW_DATA_SUFFIX: &str = "image.7z";
+/// Magic of a `.tbp` new-data file: `TBP1`, version byte, 12-byte nonce, then the
+/// brotli stream XORed with ChaCha20 (IETF, block counter from 0).
+pub const TBP_MAGIC: &[u8; 4] = b"TBP1";
+pub const TBP_VERSION: u8 = 1;
+/// Header bytes before the encrypted brotli stream.
+pub const TBP_HEADER: usize = 17;
+/// Key slot of our updater (see resources `common/global/release/updater/`): this magic,
+/// mask A (32), mask B (32), flags (u32 LE, 1 = key present). The key is
+/// `A ^ B ^ KEY_SLOT_CONST`. The template ships with an empty slot; every zip gets a copy
+/// with the builder's key written into it.
+pub const KEY_SLOT_MAGIC: &[u8; 16] = b"TGZX_TBP_KSLOT01";
+/// Constant compiled into the updater's key slot code.
+pub const KEY_SLOT_CONST: &[u8; 32] = b"tgzxPortKit/tbp-key-mask/v1-2026";
+/// Bytes of the slot after the magic.
+const SLOT_BODY: usize = 32 + 32 + 4;
+
+/// Where `tgzx key init` puts the key: `$TGZX_TBP_KEY`, else `~/.config/tgzx/tbp.key`.
+pub fn default_tbp_key_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TGZX_TBP_KEY") {
+        return Some(PathBuf::from(p));
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".config/tgzx/tbp.key"))
+}
+
+/// Creates a random key at `path` (dir 0700, file 0600). Refuses to replace an existing
+/// key unless `force`. Returns the fingerprint.
+pub fn init_tbp_key(path: &Path, force: bool) -> PResult<String> {
+    if path.exists() && !force {
+        return Err(PError::Config(format!("{}: a tbp key exists; --force replaces it", path.display())));
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    io(dir, std::fs::create_dir_all(dir))?;
+    let mut key = [0u8; 32];
+    getrandom::getrandom(&mut key).map_err(|e| PError::Io { path: path.to_path_buf(), err: std::io::Error::other(e) })?;
+    let tmp = path.with_extension("key.part");
+    {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            o.mode(0o600);
+            io(dir, std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)))?;
+        }
+        let mut f = io(&tmp, o.open(&tmp))?;
+        io(&tmp, f.write_all(&key))?;
+        io(&tmp, f.sync_all())?;
+    }
+    io(path, std::fs::rename(&tmp, path))?;
+    Ok(key_fingerprint(&key))
+}
+
+fn slot_offset(bin: &[u8]) -> PResult<usize> {
+    let hits: Vec<usize> = bin.windows(KEY_SLOT_MAGIC.len()).enumerate().filter(|(_, w)| w == KEY_SLOT_MAGIC).map(|(i, _)| i).collect();
+    match hits.as_slice() {
+        [i] if bin.len() >= i + KEY_SLOT_MAGIC.len() + SLOT_BODY => Ok(i + KEY_SLOT_MAGIC.len()),
+        [] => Err(PError::Config("update-binary has no tbp key slot (not our updater?)".into())),
+        [_] => Err(PError::Config("update-binary: tbp key slot is truncated".into())),
+        _ => Err(PError::Config(format!("update-binary: tbp key slot magic found {} times", hits.len()))),
+    }
+}
+
+/// Writes `key` into the empty key slot of an updater image: random mask A,
+/// `B = key ^ A ^ KEY_SLOT_CONST`, flags 1. Refuses a slot that already holds a key.
+pub fn inject_tbp_key(bin: &mut [u8], key: &[u8; 32]) -> PResult<()> {
+    let o = slot_offset(bin)?;
+    if bin[o..o + SLOT_BODY].iter().any(|&b| b != 0) {
+        return Err(PError::Config("update-binary: tbp key slot is not empty".into()));
+    }
+    let mut a = [0u8; 32];
+    getrandom::getrandom(&mut a).map_err(|e| PError::Config(format!("random: {e}")))?;
+    for i in 0..32 {
+        bin[o + i] = a[i];
+        bin[o + 32 + i] = key[i] ^ a[i] ^ KEY_SLOT_CONST[i];
+    }
+    bin[o + 64..o + 68].copy_from_slice(&1u32.to_le_bytes());
+    Ok(())
+}
+
+/// The key in an updater's slot, `None` when the slot is empty.
+pub fn extract_tbp_key(bin: &[u8]) -> PResult<Option<[u8; 32]>> {
+    let o = slot_offset(bin)?;
+    if u32::from_le_bytes(bin[o + 64..o + 68].try_into().unwrap()) != 1 {
+        return Ok(None);
+    }
+    let mut k = [0u8; 32];
+    for i in 0..32 {
+        k[i] = bin[o + i] ^ bin[o + 32 + i] ^ KEY_SLOT_CONST[i];
+    }
+    Ok(Some(k))
+}
+
+/// How the `new` blocks of a partition are stored in a dynamic zip
+/// (`DEVICE_RELEASE_NEW_DATA_FORMAT`).
+#[derive(Clone)]
+pub enum NewData {
+    /// `<p>.new.dat.br`: plain brotli, read by any AOSP updater.
+    Br,
+    /// `<p>.tbp`: brotli encrypted with ChaCha20, read only by our updater.
+    Tbp { key: [u8; 32] },
+}
+
+impl NewData {
+    /// Zip entry name of a partition's new data.
+    pub fn file_name(&self, part: &str) -> String {
+        match self {
+            NewData::Br => format!("{part}.new.dat.br"),
+            NewData::Tbp { .. } => format!("{part}.tbp"),
+        }
+    }
+}
+
+/// Reads a raw 32-byte key file.
+pub fn read_tbp_key(path: &Path) -> PResult<[u8; 32]> {
+    let b = std::fs::read(path).map_err(|e| {
+        PError::Config(format!("{}: cannot read the tbp key ({e}); run `tgzx key init` or set TGZX_TBP_KEY", path.display()))
+    })?;
+    b.as_slice()
+        .try_into()
+        .map_err(|_| PError::Config(format!("{}: tbp key must be 32 raw bytes, found {}", path.display(), b.len())))
+}
+
+/// First 8 hex digits of sha256(key): names a key without showing it.
+pub fn key_fingerprint(key: &[u8; 32]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(key).iter().take(4).map(|b| format!("{b:02x}")).collect()
+}
+
+fn chacha(key: &[u8; 32], nonce: &[u8; 12]) -> chacha20::ChaCha20 {
+    use chacha20::cipher::KeyIvInit;
+    chacha20::ChaCha20::new(key.into(), nonce.into())
+}
+
+/// Writes the `.tbp` header, then encrypts everything written through it.
+pub struct TbpWriter<W: Write> {
+    inner: W,
+    cipher: chacha20::ChaCha20,
+    buf: Vec<u8>,
+}
+
+impl<W: Write> TbpWriter<W> {
+    pub fn new(mut inner: W, key: &[u8; 32], nonce: [u8; 12]) -> std::io::Result<Self> {
+        inner.write_all(TBP_MAGIC)?;
+        inner.write_all(&[TBP_VERSION])?;
+        inner.write_all(&nonce)?;
+        Ok(Self { inner, cipher: chacha(key, &nonce), buf: Vec::new() })
+    }
+
+    /// Header with a random nonce.
+    pub fn with_random_nonce(inner: W, key: &[u8; 32]) -> std::io::Result<Self> {
+        let mut nonce = [0u8; 12];
+        getrandom::getrandom(&mut nonce).map_err(std::io::Error::other)?;
+        Self::new(inner, key, nonce)
+    }
+
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: Write> Write for TbpWriter<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        use chacha20::cipher::StreamCipher;
+        self.buf.clear();
+        self.buf.extend_from_slice(data);
+        self.cipher.apply_keystream(&mut self.buf);
+        self.inner.write_all(&self.buf)?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Checks the `.tbp` header, then decrypts what is read through it.
+pub struct TbpReader<R: Read> {
+    inner: R,
+    cipher: chacha20::ChaCha20,
+}
+
+impl<R: Read> TbpReader<R> {
+    pub fn new(mut inner: R, key: &[u8; 32]) -> PResult<Self> {
+        let mut h = [0u8; TBP_HEADER];
+        inner.read_exact(&mut h).map_err(|e| PError::Input(format!("tbp header: {e}")))?;
+        if &h[..4] != TBP_MAGIC || h[4] != TBP_VERSION {
+            return Err(PError::Input(format!(
+                "not a TBP1 version {TBP_VERSION} new-data file (magic {:02x?}, version {})",
+                &h[..4],
+                h[4]
+            )));
+        }
+        let nonce: [u8; 12] = h[5..].try_into().unwrap();
+        Ok(Self { inner, cipher: chacha(key, &nonce) })
+    }
+}
+
+impl<R: Read> Read for TbpReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use chacha20::cipher::StreamCipher;
+        let n = self.inner.read(out)?;
+        self.cipher.apply_keystream(&mut out[..n]);
+        Ok(n)
+    }
+}
 
 /// A partition of a dynamic zip: name without slot suffix, image size.
 #[derive(Debug, Clone)]
@@ -37,6 +241,9 @@ pub struct FinishOptions {
     pub date: String,
     /// Package name: `<project>.zip` / `<project>_ota.zip`.
     pub project: String,
+    /// Raw 32-byte key for `tbp` new data, written into the zip's copy of the updater.
+    /// Only read when a dynamic zip uses `tbp`.
+    pub tbp_key: Option<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -46,6 +253,8 @@ pub struct FinishReport {
     /// Post-build scripts that ran.
     pub scripts: usize,
     pub warnings: Vec<String>,
+    /// New-data format of the dynamic zip: `br` or `tbp (key <fingerprint>)`.
+    pub new_data: Option<String>,
 }
 
 /// `DEVICE_BUILD_OUTPUT` entries (`super_zip`, `dynamic_zip`, ...).
@@ -60,9 +269,26 @@ pub fn wants_super(r: &Recipe) -> bool {
     !(r.is_release() && o.contains("dynamic_zip") && !o.contains("super_zip"))
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
 /// Today as `dd/mm/yyyy` (UTC).
 pub fn today() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    civil(now_secs())
+}
+
+/// Now as `yyyy-mm-dd_HH-MM-SS` (UTC), the old engine's project-name stamp.
+pub fn stamp() -> String {
+    let secs = now_secs();
+    let d = civil(secs);
+    let (dd, mm, yy) = (&d[0..2], &d[3..5], &d[6..]);
+    let t = secs % 86_400;
+    format!("{yy}-{mm}-{dd}_{:02}-{:02}-{:02}", t / 3600, t / 60 % 60, t % 60)
+}
+
+/// `dd/mm/yyyy` of a Unix time (UTC).
+fn civil(secs: u64) -> String {
     let z = (secs / 86_400) as i64 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -138,19 +364,106 @@ pub fn img2sdat(img: &Path, new_dat: &mut dyn Write) -> PResult<String> {
     Ok(out)
 }
 
-/// `<dir>/<name>.transfer.list`, `<name>.image.7z` (brotli of new.dat, quality 6) and an
-/// empty `<name>.patch.dat` for one raw image.
-pub fn write_block_ota(img: &Path, dir: &Path, name: &str) -> PResult<()> {
-    let br = dir.join(format!("{name}.{NEW_DATA_SUFFIX}"));
-    let file = BufWriter::with_capacity(1 << 20, io(&br, File::create(&br))?);
-    let mut enc = brotli::CompressorWriter::new(file, 1 << 16, 6, 22);
-    let list = img2sdat(img, &mut enc)?;
-    io(&br, enc.flush())?;
-    io(&br, enc.into_inner().flush())?;
+/// `<dir>/<name>.transfer.list`, the new data (brotli quality 6, `<name>.new.dat.br`
+/// or encrypted `<name>.tbp`) and an empty `<name>.patch.dat` for one raw image.
+/// Returns the new-data file name.
+pub fn write_block_ota(img: &Path, dir: &Path, name: &str, fmt: &NewData) -> PResult<String> {
+    let file_name = fmt.file_name(name);
+    let nd = dir.join(&file_name);
+    let file = BufWriter::with_capacity(1 << 20, io(&nd, File::create(&nd))?);
+    let list = match fmt {
+        NewData::Br => {
+            let mut enc = brotli::CompressorWriter::new(file, 1 << 16, 6, 22);
+            let list = img2sdat(img, &mut enc)?;
+            io(&nd, enc.flush())?;
+            io(&nd, enc.into_inner().flush())?;
+            list
+        }
+        NewData::Tbp { key } => {
+            let tbp = io(&nd, TbpWriter::with_random_nonce(file, key))?;
+            let mut enc = brotli::CompressorWriter::new(tbp, 1 << 16, 6, 22);
+            let list = img2sdat(img, &mut enc)?;
+            io(&nd, enc.flush())?;
+            io(&nd, enc.into_inner().into_inner().flush())?;
+            list
+        }
+    };
     let tl = dir.join(format!("{name}.transfer.list"));
     io(&tl, std::fs::write(&tl, list))?;
     let pd = dir.join(format!("{name}.patch.dat"));
     io(&pd, std::fs::write(&pd, b""))?;
+    Ok(file_name)
+}
+
+/// sdat2img for a dynamic zip: rebuilds partition `part` from `<part>.transfer.list` and
+/// its new data (`<part>.tbp` with `key`, `<part>.new.dat.br`, `<part>.image.7z` or a
+/// plain `<part>.new.dat`) into `out`. Fails when the data does not decode or does not
+/// match the list exactly.
+pub fn rebuild_from_ota(zip: &Path, part: &str, key: Option<&[u8; 32]>, out: &Path) -> PResult<()> {
+    let zerr = |e: zip::result::ZipError| PError::Io { path: zip.to_path_buf(), err: std::io::Error::other(e) };
+    let mut a = zip::ZipArchive::new(io(zip, File::open(zip))?).map_err(zerr)?;
+    let mut list = String::new();
+    io(zip, a.by_name(&format!("{part}.transfer.list")).map_err(zerr)?.read_to_string(&mut list))?;
+    let names: Vec<String> = a.file_names().map(String::from).collect();
+    let pick = [format!("{part}.tbp"), format!("{part}.new.dat.br"), format!("{part}.image.7z"), format!("{part}.new.dat")]
+        .into_iter()
+        .find(|n| names.contains(n))
+        .ok_or_else(|| PError::Input(format!("{}: no new data for {part}", zip.display())))?;
+    let entry = a.by_name(&pick).map_err(zerr)?;
+    let mut data: Box<dyn Read> = if pick.ends_with(".tbp") {
+        let key = key.ok_or_else(|| PError::Config(format!("{pick}: a tbp key is needed")))?;
+        Box::new(brotli::Decompressor::new(TbpReader::new(entry, key)?, 1 << 16))
+    } else if pick.ends_with(".new.dat") {
+        Box::new(entry)
+    } else {
+        Box::new(brotli::Decompressor::new(entry, 1 << 16))
+    };
+    let bad = |m: String| PError::Input(format!("{}: {part}: {m}", zip.display()));
+    let mut lines = list.lines();
+    let version = lines.next().unwrap_or("");
+    if !matches!(version, "1" | "2" | "3" | "4") {
+        return Err(bad(format!("transfer list version {version:?}")));
+    }
+    let total: u64 = lines.next().and_then(|v| v.parse().ok()).ok_or_else(|| bad("transfer list block count".into()))?;
+    if version != "1" {
+        lines.next();
+        lines.next();
+    }
+    let f = io(out, File::create(out))?;
+    io(out, f.set_len(total * BLOCK as u64))?;
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    let mut buf = vec![0u8; BLOCK];
+    let zero = vec![0u8; BLOCK];
+    for l in lines {
+        let (cmd, arg) = l.split_once(' ').ok_or_else(|| bad(format!("bad line {l:?}")))?;
+        let v: Vec<u64> = arg.split(',').map(|x| x.parse()).collect::<Result<_, _>>().map_err(|_| bad(format!("bad ranges {l:?}")))?;
+        if v.is_empty() || v[0] as usize != v.len() - 1 || v[0] % 2 != 0 {
+            return Err(bad(format!("bad ranges {l:?}")));
+        }
+        for c in v[1..].chunks(2) {
+            let (s, e) = (c[0], c[1]);
+            if s > e || e > total {
+                return Err(bad(format!("range {s}-{e} outside {total} blocks")));
+            }
+            use std::io::{Seek, SeekFrom};
+            io(out, w.seek(SeekFrom::Start(s * BLOCK as u64)))?;
+            for _ in s..e {
+                match cmd {
+                    "new" => {
+                        data.read_exact(&mut buf).map_err(|e| bad(format!("new data: {e}")))?;
+                        io(out, w.write_all(&buf))?;
+                    }
+                    "zero" | "erase" => io(out, w.write_all(&zero))?,
+                    _ => return Err(bad(format!("command {cmd} is not a full-image command"))),
+                }
+            }
+        }
+    }
+    let mut rest = [0u8; 1];
+    if data.read(&mut rest).map_err(|e| bad(format!("new data: {e}")))? != 0 {
+        return Err(bad("new data is longer than the transfer list".into()));
+    }
+    io(out, w.flush())?;
     Ok(())
 }
 
@@ -175,7 +488,16 @@ pub fn op_list(parts: &[OtaPart], super_size: u64) -> String {
 /// The old engine's updater script: banner, model and slot checks, dynamic partition
 /// update, one block_image_update per partition, then `extras` (`(file, partition)`)
 /// written raw to `/dev/block/by-name/<partition>`.
-pub fn updater_script(models: &[String], rom: &str, device: &str, date: &str, parts: &[String], extras: &[(String, String)]) -> String {
+/// `new_data_suffix` names each partition's new data `<p>.<suffix>`.
+pub fn updater_script(
+    models: &[String],
+    rom: &str,
+    device: &str,
+    date: &str,
+    parts: &[String],
+    new_data_suffix: &str,
+    extras: &[(String, String)],
+) -> String {
     let conds: Vec<String> = models.iter().map(|m| format!("getprop(\"ro.product.model\") == \"{m}\"")).collect();
     let assert_line = format!(
         "({}) || abort(\"E3004: This package is for \\\"{}\\\" model; this is a \\\"\" + getprop(\"ro.product.model\") + \"\\\".\");",
@@ -221,7 +543,7 @@ pub fn updater_script(models: &[String], rom: &str, device: &str, date: &str, pa
         v.push(format!("ui_print(\"Patching {p} image unconditionally...\");"));
         v.push("show_progress(0.100000, 0);".into());
         v.push(format!(
-            "block_image_update(map_partition(\"{p}\"), package_extract_file(\"{p}.transfer.list\"), \"{p}.{NEW_DATA_SUFFIX}\", \"{p}.patch.dat\") ||"
+            "block_image_update(map_partition(\"{p}\"), package_extract_file(\"{p}.transfer.list\"), \"{p}.{new_data_suffix}\", \"{p}.patch.dat\") ||"
         ));
         v.push(format!("  abort(\"E1001: Failed to update {p} image.\");"));
     }
@@ -298,7 +620,25 @@ fn dynamic_zip_extras(dir: &Path, stage: &Path) -> PResult<Vec<(String, String)>
     Ok(cfg.into_iter().collect())
 }
 
-fn dynamic_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &FinishOptions) -> PResult<PathBuf> {
+/// `DEVICE_RELEASE_NEW_DATA_FORMAT` (`tbp` when unset) with its key.
+pub fn new_data_format(r: &Recipe, key: Option<&Path>) -> PResult<NewData> {
+    let v = r.device_cfg.get("DEVICE_RELEASE_NEW_DATA_FORMAT").map(|v| v.to_lowercase());
+    match v.as_deref().unwrap_or("tbp") {
+        "br" => Ok(NewData::Br),
+        "tbp" => {
+            let hint = "DEVICE_RELEASE_NEW_DATA_FORMAT=tbp needs your key: run `tgzx key init` (or set TGZX_TBP_KEY)";
+            let path = key.ok_or_else(|| PError::Config(hint.into()))?;
+            if !path.is_file() {
+                return Err(PError::Config(format!("{}: no tbp key. {hint}", path.display())));
+            }
+            Ok(NewData::Tbp { key: read_tbp_key(path)? })
+        }
+        other => Err(PError::Config(format!("DEVICE_RELEASE_NEW_DATA_FORMAT={other}: expected tbp or br"))),
+    }
+}
+
+fn dynamic_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &FinishOptions) -> PResult<(PathBuf, String)> {
+    let fmt = new_data_format(r, o.tbp_key.as_deref())?;
     let super_size: u64 = r
         .device_cfg
         .get("DEVICE_SUPER_SIZE")
@@ -324,13 +664,20 @@ fn dynamic_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &F
     }
     io(&stage, std::fs::create_dir_all(&stage))?;
     for p in &names {
-        write_block_ota(&images[p], &stage, p)?;
+        write_block_ota(&images[p], &stage, p, &fmt)?;
     }
     let template = r.resources.join("common/global/release/dynamic_zip");
     if !template.is_dir() {
         return Err(PError::Config(format!("{}: release template missing", template.display())));
     }
     copy_contents(&template, &stage)?;
+    if let NewData::Tbp { key } = &fmt {
+        // only the zip's copy gets the key; the template stays clean
+        let ub = stage.join("META-INF/com/google/android/update-binary");
+        let mut bin = io(&ub, std::fs::read(&ub))?;
+        inject_tbp_key(&mut bin, key).map_err(|e| PError::Config(format!("{}: {e}", template.display())))?;
+        io(&ub, std::fs::write(&ub, bin))?;
+    }
     let mut extras = dynamic_zip_extras(&r.device_dir, &stage)?;
     // the source recipe keeps its extras for this device in release/<device>/dynamic_zip
     extras.extend(dynamic_zip_extras(&r.source_dir.join("release").join(&r.device), &stage)?);
@@ -339,7 +686,8 @@ fn dynamic_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &F
         .get("DEVICE_ASSERT_MODEL")
         .map(|m| m.split(',').map(|x| x.trim().to_string()).collect())
         .unwrap_or_else(|| vec![String::new()]);
-    let script = updater_script(&models, &r.rom, &r.device, &o.date, &names, &extras);
+    let suffix = fmt.file_name("").trim_start_matches('.').to_string();
+    let script = updater_script(&models, &r.rom, &r.device, &o.date, &names, &suffix, &extras);
     let us = stage.join("META-INF/com/google/android/updater-script");
     io(&us, std::fs::create_dir_all(us.parent().unwrap()))?;
     io(&us, std::fs::write(&us, script))?;
@@ -348,7 +696,11 @@ fn dynamic_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &F
     let zip = out.join(format!("{}_ota.zip", o.project));
     zip_dir(&stage, &zip)?;
     io(&stage, std::fs::remove_dir_all(&stage))?;
-    Ok(zip)
+    let desc = match &fmt {
+        NewData::Br => "br".to_string(),
+        NewData::Tbp { key } => format!("tbp (key {})", key_fingerprint(key)),
+    };
+    Ok((zip, desc))
 }
 
 fn super_zip(r: &Recipe, out: &Path, o: &FinishOptions) -> PResult<PathBuf> {
@@ -378,7 +730,9 @@ pub fn finish(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &Fi
         if pk.contains("super_zip") {
             rep.packages.push(super_zip(r, out, o)?);
         } else if pk.contains("dynamic_zip") {
-            rep.packages.push(dynamic_zip(r, images, out, o)?);
+            let (zip, desc) = dynamic_zip(r, images, out, o)?;
+            rep.packages.push(zip);
+            rep.new_data = Some(desc);
         }
     } else if bt == "debug_public" && pk.contains("super_zip") {
         rep.packages.push(super_zip(r, out, o)?);

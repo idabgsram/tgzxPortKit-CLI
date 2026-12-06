@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 
 use common::*;
 use tgzx_pipeline::recipe::load;
-use tgzx_pipeline::release::{finish, img2sdat, op_list, updater_script, FinishOptions, OtaPart};
+use tgzx_pipeline::release::{
+    extract_tbp_key, finish, img2sdat, init_tbp_key, inject_tbp_key, key_fingerprint, op_list, read_tbp_key,
+    rebuild_from_ota, updater_script, FinishOptions, OtaPart, TbpReader, TbpWriter, KEY_SLOT_MAGIC,
+};
 use tgzx_pipeline::PError;
 
 const BS: usize = 4096;
@@ -113,6 +116,7 @@ fn updater_script_checks_model_and_slot_then_patches() {
         "dev",
         "05/12/2026",
         &["product".into(), "system".into()],
+        "new.dat.br",
         &[("boot.img".into(), "boot".into())],
     );
     assert!(s.contains(
@@ -123,7 +127,7 @@ fn updater_script_checks_model_and_slot_then_patches() {
     assert!(s.contains("ui_print(\"Flashing rom for dev\");"));
     assert!(s.contains("ui_print(\"Build 05/12/2026\");"));
     let upd = s.find("assert(update_dynamic_partitions(package_extract_file(\"dynamic_partitions_op_list\")));").unwrap();
-    let p = s.find("block_image_update(map_partition(\"product\"), package_extract_file(\"product.transfer.list\"), \"product.image.7z\", \"product.patch.dat\") ||").unwrap();
+    let p = s.find("block_image_update(map_partition(\"product\"), package_extract_file(\"product.transfer.list\"), \"product.new.dat.br\", \"product.patch.dat\") ||").unwrap();
     let y = s.find("block_image_update(map_partition(\"system\")").unwrap();
     let extra = s.find("package_extract_file(\"boot.img\", \"/dev/block/by-name/boot\");").unwrap();
     assert!(upd < p && p < y && y < extra, "order");
@@ -135,7 +139,9 @@ const REL_DEV: &str = "DEVICE_BUILD_OUTPUT=dynamic_zip\nDEVICE_ASSERT_MODEL=A75\
 /// Recipe fixture with the release template and built images of 2 partitions.
 fn release_fixture(t: &Path, device_extra: &str, build_type: &str) -> (tgzx_pipeline::Recipe, BTreeMap<String, PathBuf>, PathBuf) {
     let res = recipe(t, SRC_CFG, &format!("{DEV_CFG}{device_extra}"));
-    write(&res.join("common/global/release/dynamic_zip/META-INF/com/google/android/update-binary"), "bin");
+    let ub = res.join("common/global/release/dynamic_zip/META-INF/com/google/android/update-binary");
+    write(&ub, "");
+    std::fs::write(&ub, updater_template()).unwrap();
     let (r, _) = load(&res, "rom", "dev", build_type, &t.join("work/inputs")).unwrap();
     let out = t.join("work/out/rom_dev_out");
     let mut imgs = BTreeMap::new();
@@ -150,8 +156,96 @@ fn release_fixture(t: &Path, device_extra: &str, build_type: &str) -> (tgzx_pipe
     (r, imgs, out)
 }
 
+const KEY: [u8; 32] = *b"0123456789abcdef0123456789ABCDEF";
+
+/// A stand-in updater with an empty key slot.
+fn updater_template() -> Vec<u8> {
+    let mut b = b"\x7fELF code before".to_vec();
+    b.extend_from_slice(KEY_SLOT_MAGIC);
+    b.extend_from_slice(&[0u8; 68]);
+    b.extend_from_slice(b"code after");
+    b
+}
+
+/// `<t>/keys/tbp.key` holding the test key.
+fn key_dir(t: &Path) -> PathBuf {
+    let k = t.join("keys/tbp.key");
+    std::fs::create_dir_all(k.parent().unwrap()).unwrap();
+    std::fs::write(&k, KEY).unwrap();
+    k
+}
+
 fn opts(t: &Path) -> FinishOptions {
-    FinishOptions { tools: t.join("tools"), date: "05/12/2026".into(), project: "rom_dev_release".into() }
+    FinishOptions {
+        tools: t.join("tools"),
+        date: "05/12/2026".into(),
+        project: "rom_dev_release".into(),
+        tbp_key: Some(key_dir(t)),
+    }
+}
+
+/// brotli stream -> bytes
+fn unbrotli(r: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut dat = Vec::new();
+    brotli::Decompressor::new(r, 4096).read_to_end(&mut dat)?;
+    Ok(dat)
+}
+
+#[test]
+fn tbp_round_trip_and_wrong_key() {
+    let mut data = Vec::new();
+    for i in 0..20_000u32 {
+        data.extend_from_slice(format!("line {i} of new.dat\n").as_bytes());
+    }
+    let mut br = Vec::new();
+    {
+        let mut w = brotli::CompressorWriter::new(&mut br, 4096, 6, 22);
+        std::io::Write::write_all(&mut w, &data).unwrap();
+    }
+    let mut enc = Vec::new();
+    {
+        let mut w = TbpWriter::new(&mut enc, &KEY, [7u8; 12]).unwrap();
+        // odd chunk sizes: the keystream must continue across writes
+        for c in br.chunks(1000) {
+            std::io::Write::write_all(&mut w, c).unwrap();
+        }
+    }
+    assert_eq!(&enc[..4], b"TBP1");
+    assert_eq!(enc[4], 1);
+    assert_eq!(&enc[5..17], &[7u8; 12]);
+    assert_eq!(enc.len(), br.len() + 17);
+    assert_ne!(&enc[17..], &br[..], "payload is encrypted");
+    assert!(unbrotli(&enc[17..]).map(|d| d != data).unwrap_or(true), "ciphertext is not brotli");
+    let dec = unbrotli(TbpReader::new(&enc[..], &KEY).unwrap()).unwrap();
+    assert_eq!(dec, data);
+    let mut wrong = KEY;
+    wrong[0] ^= 1;
+    let bad = unbrotli(TbpReader::new(&enc[..], &wrong).unwrap());
+    assert!(bad.map(|d| d != data).unwrap_or(true), "a wrong key must not give the data back");
+}
+
+#[test]
+fn tbp_reader_refuses_bad_magic_and_version() {
+    let mut enc = Vec::new();
+    TbpWriter::new(&mut enc, &KEY, [1u8; 12]).unwrap();
+    let mut bad = enc.clone();
+    bad[0] = b'X';
+    assert!(TbpReader::new(&bad[..], &KEY).is_err());
+    bad = enc.clone();
+    bad[4] = 2;
+    assert!(TbpReader::new(&bad[..], &KEY).is_err());
+    assert!(TbpReader::new(&enc[..10], &KEY).is_err(), "short header");
+}
+
+#[test]
+fn tbp_key_file_must_be_32_bytes() {
+    let t = tempfile::tempdir().unwrap();
+    let k = key_dir(t.path());
+    assert_eq!(read_tbp_key(&k).unwrap(), KEY);
+    assert_eq!(key_fingerprint(&KEY).len(), 8);
+    std::fs::write(&k, b"short").unwrap();
+    assert!(read_tbp_key(&k).is_err());
+    assert!(read_tbp_key(&t.path().join("none")).is_err());
 }
 
 fn zip_names(z: &Path) -> Vec<String> {
@@ -185,20 +279,35 @@ fn release_dynamic_zip_package() {
         "dynamic_partitions_op_list",
         "boot.img",
         "system.transfer.list",
-        "system.image.7z",
+        "system.tbp",
         "system.patch.dat",
         "product.transfer.list",
-        "product.image.7z",
+        "product.tbp",
     ] {
         assert!(names.iter().any(|x| x == n), "{n} missing from {names:?}");
     }
-    assert!(!names.iter().any(|x| x.ends_with(".new.dat")), "{names:?}");
-    // the brotli stream holds the data blocks of system.img
-    let br = zip_read(&z, "system.image.7z");
-    let mut dat = Vec::new();
-    brotli::Decompressor::new(&br[..], 4096).read_to_end(&mut dat).unwrap();
+    assert!(!names.iter().any(|x| x.ends_with(".new.dat") || x.ends_with(".br") || x.ends_with(".7z")), "{names:?}");
+    assert_eq!(rep.new_data.as_deref(), Some(format!("tbp (key {})", key_fingerprint(&KEY)).as_str()));
+    // the zip's updater carries the key; the template stays empty
+    let ub = zip_read(&z, "META-INF/com/google/android/update-binary");
+    assert_eq!(ub.len(), updater_template().len());
+    assert_eq!(extract_tbp_key(&ub).unwrap(), Some(KEY));
+    let tpl = r.resources.join("common/global/release/dynamic_zip/META-INF/com/google/android/update-binary");
+    assert_eq!(std::fs::read(tpl).unwrap(), updater_template());
+    // the encrypted brotli stream holds the data blocks of system.img
+    let enc = zip_read(&z, "system.tbp");
+    let dat = unbrotli(TbpReader::new(&enc[..], &KEY).unwrap()).unwrap();
     let list = String::from_utf8(zip_read(&z, "system.transfer.list")).unwrap();
     assert_eq!(apply(&list, &dat, 6), std::fs::read(&imgs["system"]).unwrap());
+    // the host verifier rebuilds every partition from the zip
+    for p in ["system", "product"] {
+        let back = t.path().join(format!("{p}.back"));
+        rebuild_from_ota(&z, p, Some(&KEY), &back).unwrap();
+        assert_eq!(std::fs::read(&back).unwrap(), std::fs::read(&imgs[p]).unwrap(), "{p}");
+    }
+    let mut wrong = KEY;
+    wrong[5] ^= 0x80;
+    assert!(rebuild_from_ota(&z, "system", Some(&wrong), &t.path().join("bad")).is_err());
     let ops = String::from_utf8(zip_read(&z, "dynamic_partitions_op_list")).unwrap();
     assert!(ops.find("add product ").unwrap() < ops.find("add system ").unwrap(), "super order");
     assert!(ops.contains(&format!("resize system {}", 6 * BS)));
@@ -275,6 +384,137 @@ fn dynamic_zip_too_big_for_super_is_refused() {
     r.device_cfg.insert("DEVICE_SUPER_SIZE".into(), "4096".into());
     match finish(&r, &imgs, &out, &opts(t.path())) {
         Err(PError::Config(m)) => assert!(m.contains("DEVICE_SUPER_SIZE"), "{m}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+#[test]
+fn release_br_format_keeps_plain_brotli_and_the_template_updater() {
+    let t = tempfile::tempdir().unwrap();
+    let (r, imgs, out) = release_fixture(t.path(), &format!("{REL_DEV}DEVICE_RELEASE_NEW_DATA_FORMAT=br\n"), "release");
+    let mut o = opts(t.path());
+    o.tbp_key = None; // br needs no key
+    let rep = finish(&r, &imgs, &out, &o).unwrap();
+    let z = &rep.packages[0];
+    assert_eq!(rep.new_data.as_deref(), Some("br"));
+    let names = zip_names(z);
+    assert!(names.iter().any(|x| x == "system.new.dat.br"), "{names:?}");
+    assert!(!names.iter().any(|x| x.ends_with(".tbp")), "{names:?}");
+    assert_eq!(zip_read(z, "META-INF/com/google/android/update-binary"), updater_template());
+    let us = String::from_utf8(zip_read(z, "META-INF/com/google/android/updater-script")).unwrap();
+    assert!(us.contains("\"system.new.dat.br\", \"system.patch.dat\")"), "{us}");
+    let dat = unbrotli(&zip_read(z, "system.new.dat.br")[..]).unwrap();
+    let list = String::from_utf8(zip_read(z, "system.transfer.list")).unwrap();
+    assert_eq!(apply(&list, &dat, 6), std::fs::read(&imgs["system"]).unwrap());
+    let back = t.path().join("system.back");
+    rebuild_from_ota(z, "system", None, &back).unwrap();
+    assert_eq!(std::fs::read(&back).unwrap(), std::fs::read(&imgs["system"]).unwrap());
+}
+
+#[test]
+fn release_tbp_script_names_the_tbp_file() {
+    let t = tempfile::tempdir().unwrap();
+    let (r, imgs, out) = release_fixture(t.path(), REL_DEV, "release");
+    let rep = finish(&r, &imgs, &out, &opts(t.path())).unwrap();
+    let us = String::from_utf8(zip_read(&rep.packages[0], "META-INF/com/google/android/updater-script")).unwrap();
+    assert!(us.contains(
+        "block_image_update(map_partition(\"system\"), package_extract_file(\"system.transfer.list\"), \"system.tbp\", \"system.patch.dat\") ||"
+    ), "{us}");
+}
+
+#[test]
+fn release_tbp_without_key_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let (r, imgs, out) = release_fixture(t.path(), REL_DEV, "release");
+    let mut o = opts(t.path());
+    o.tbp_key = Some(t.path().join("nokey/tbp.key"));
+    match finish(&r, &imgs, &out, &o) {
+        Err(PError::Config(m)) => assert!(m.contains("tgzx key init") && m.contains("tbp"), "{m}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    o.tbp_key = None;
+    assert!(matches!(finish(&r, &imgs, &out, &o), Err(PError::Config(_))));
+}
+
+#[test]
+fn release_tbp_needs_a_template_with_one_key_slot() {
+    let t = tempfile::tempdir().unwrap();
+    let (r, imgs, out) = release_fixture(t.path(), REL_DEV, "release");
+    let ub = r.resources.join("common/global/release/dynamic_zip/META-INF/com/google/android/update-binary");
+    std::fs::write(&ub, "prebuilt without a slot").unwrap();
+    match finish(&r, &imgs, &out, &opts(t.path())) {
+        Err(PError::Config(m)) => assert!(m.contains("key slot"), "{m}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+#[test]
+fn key_slot_inject_then_extract() {
+    let mut bin = updater_template();
+    assert_eq!(extract_tbp_key(&bin).unwrap(), None, "empty slot");
+    inject_tbp_key(&mut bin, &KEY).unwrap();
+    assert_eq!(extract_tbp_key(&bin).unwrap(), Some(KEY));
+    let o = bin.windows(16).position(|w| w == KEY_SLOT_MAGIC).unwrap() + 16;
+    assert!(bin.windows(32).all(|w| w != KEY), "the key is not stored in plain");
+    assert_eq!(&bin[o + 64..o + 68], &1u32.to_le_bytes());
+    assert!(inject_tbp_key(&mut bin, &KEY).is_err(), "a filled slot is refused");
+    let mut two = updater_template();
+    two.extend_from_slice(&updater_template());
+    assert!(inject_tbp_key(&mut two, &KEY).is_err(), "two slots are refused");
+    assert!(inject_tbp_key(&mut b"no slot".to_vec(), &KEY).is_err());
+    let mut cut = updater_template();
+    cut.truncate(cut.len() - 20);
+    assert!(inject_tbp_key(&mut cut, &KEY).is_err(), "truncated slot");
+}
+
+#[test]
+fn each_user_key_gives_its_own_updater() {
+    let t = tempfile::tempdir().unwrap();
+    let (r, imgs, out) = release_fixture(t.path(), REL_DEV, "release");
+    let z1 = finish(&r, &imgs, &out, &opts(t.path())).unwrap().packages.remove(0);
+    let z1 = { let k = t.path().join("k1.zip"); std::fs::rename(&z1, &k).unwrap(); k };
+    let mut o2 = opts(t.path());
+    let k2_path = t.path().join("user2/tbp.key");
+    init_tbp_key(&k2_path, false).unwrap();
+    let k2 = read_tbp_key(&k2_path).unwrap();
+    assert_ne!(k2, KEY);
+    o2.tbp_key = Some(k2_path);
+    let z2 = finish(&r, &imgs, &out, &o2).unwrap().packages.remove(0);
+    let b1 = zip_read(&z1, "META-INF/com/google/android/update-binary");
+    let b2 = zip_read(&z2, "META-INF/com/google/android/update-binary");
+    assert_ne!(b1, b2);
+    assert_eq!(extract_tbp_key(&b1).unwrap(), Some(KEY));
+    assert_eq!(extract_tbp_key(&b2).unwrap(), Some(k2));
+    let back = t.path().join("sys.back");
+    rebuild_from_ota(&z1, "system", Some(&KEY), &back).unwrap();
+    assert!(rebuild_from_ota(&z1, "system", Some(&k2), &back).is_err(), "K2 does not decode K's data");
+    rebuild_from_ota(&z2, "system", Some(&k2), &back).unwrap();
+    assert_eq!(std::fs::read(&back).unwrap(), std::fs::read(&imgs["system"]).unwrap());
+}
+
+#[test]
+fn key_init_refuses_to_overwrite_without_force() {
+    let t = tempfile::tempdir().unwrap();
+    let k = t.path().join("cfg/tgzx/tbp.key");
+    let fp = init_tbp_key(&k, false).unwrap();
+    assert_eq!(fp, key_fingerprint(&read_tbp_key(&k).unwrap()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&k).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(k.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    assert!(init_tbp_key(&k, false).is_err());
+    let fp2 = init_tbp_key(&k, true).unwrap();
+    assert_ne!(fp, fp2);
+}
+
+#[test]
+fn unknown_new_data_format_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let (r, imgs, out) = release_fixture(t.path(), &format!("{REL_DEV}DEVICE_RELEASE_NEW_DATA_FORMAT=zst\n"), "release");
+    match finish(&r, &imgs, &out, &opts(t.path())) {
+        Err(PError::Config(m)) => assert!(m.contains("DEVICE_RELEASE_NEW_DATA_FORMAT"), "{m}"),
         other => panic!("{:?}", other.map(|_| ())),
     }
 }
