@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 
 mod key;
 mod make;
+mod ota;
 mod sh;
 mod utils;
 
@@ -26,6 +27,8 @@ enum Command {
     Sh(sh::ShArgs),
     /// Build a source ROM for a target device
     Make(make::MakeArgs),
+    /// Zip that rewrites only some logical partitions of one slot (no super metadata change)
+    OtaZip(ota::OtaZipArgs),
     /// Your key for encrypted (tbp) release zips
     Key {
         #[command(subcommand)]
@@ -39,6 +42,7 @@ fn main() {
         Command::Utils { tool } => utils::run(tool, cli.json),
         Command::Make(a) => make::run(a, cli.json),
         Command::Key { cmd } => key::run(cmd, cli.json),
+        Command::OtaZip(a) => ota::run(a, cli.json),
         Command::Sh(a) => match sh::run(a, cli.json) {
             Ok(0) => Ok(()),
             Ok(code) => std::process::exit(code),

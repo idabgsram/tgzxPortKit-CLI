@@ -317,3 +317,40 @@ fn key_init_show_and_force() {
         assert!(!all.contains(&hex[..16]));
     }
 }
+
+#[test]
+fn ota_zip_writes_one_slot_partition() {
+    let t = tempfile::tempdir().unwrap();
+    let res = t.path().join("res");
+    let dev = res.join("base_devices/sdk36/dev");
+    std::fs::create_dir_all(&dev).unwrap();
+    std::fs::write(dev.join("config"), "DEVICE_ASSERT_MODEL=A75\nDEVICE_RELEASE_NEW_DATA_FORMAT=tbp\n").unwrap();
+    let ub = res.join("common/global/release/dynamic_zip/META-INF/com/google/android/update-binary");
+    std::fs::create_dir_all(ub.parent().unwrap()).unwrap();
+    let mut bin = b"ELF".to_vec();
+    bin.extend_from_slice(b"TGZX_TBP_KSLOT01");
+    bin.extend_from_slice(&[0u8; 68]);
+    std::fs::write(&ub, &bin).unwrap();
+    let img = t.path().join("vendor.img");
+    std::fs::write(&img, vec![7u8; 8192]).unwrap();
+    let key = t.path().join("k/tbp.key");
+    let z = t.path().join("vendor_b.zip");
+    let run = |extra: &[&str]| {
+        let mut c = tgzx();
+        c.args(["ota-zip", "dev", "--slot", "b", "-o"]).arg(&z).arg("--resources").arg(&res);
+        c.arg(format!("--only=vendor={}", img.display())).env("TGZX_TBP_KEY", &key).args(extra);
+        c.output().unwrap()
+    };
+    let no_key = run(&[]);
+    assert_eq!(no_key.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&no_key.stderr).contains("tgzx key init"));
+    assert!(tgzx().args(["key", "init"]).env("TGZX_TBP_KEY", &key).status().unwrap().success());
+    let ok = run(&[]);
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("vendor_b"));
+    assert!(z.is_file());
+    assert_eq!(std::fs::read(&ub).unwrap(), bin, "template untouched");
+    let bad = tgzx().args(["ota-zip", "dev", "--slot", "c", "-o"]).arg(&z).arg("--resources").arg(&res)
+        .arg(format!("--only=vendor={}", img.display())).output().unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+}

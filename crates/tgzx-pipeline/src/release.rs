@@ -559,6 +559,91 @@ pub fn updater_script(
     v.join("\n")
 }
 
+/// A zip that rewrites only some logical partitions of one slot (e.g. `vendor_b`) and
+/// leaves the super metadata alone.
+#[derive(Clone)]
+pub struct PartialOptions {
+    /// `ro.product.model` values the zip accepts.
+    pub models: Vec<String>,
+    /// Banner text: what is flashed for which device.
+    pub label: String,
+    /// Build date, `dd/mm/yyyy`.
+    pub date: String,
+    /// Slot suffix of the target partitions (`_a`, `_b`, or empty for non-A/B).
+    pub slot: String,
+    /// Partition name (no suffix) and its raw image.
+    pub parts: Vec<(String, PathBuf)>,
+    pub fmt: NewData,
+    /// update-binary template (our updater; the tbp key goes into the zip's copy).
+    pub updater: PathBuf,
+}
+
+/// Updater script of a partial zip: banner and model check, then per partition a size
+/// check of the existing logical partition `<p><slot>` (mapped by its full name, so the
+/// running slot does not matter) and a block_image_update into it. No dynamic partition
+/// update, no slot check, no raw by-name writes.
+pub fn partial_updater_script(o: &PartialOptions, sizes: &[u64]) -> String {
+    let conds: Vec<String> = o.models.iter().map(|m| format!("getprop(\"ro.product.model\") == \"{m}\"")).collect();
+    let mut v = vec![
+        "ui_print(\"================================\");".to_string(),
+        format!("ui_print(\"tgzx partial update: {}\");", o.label),
+        format!("ui_print(\"Build {}\");", o.date),
+        "ui_print(\"================================\");".into(),
+        "ui_print(\"Checking Device Model...\");".into(),
+        format!(
+            "({}) || abort(\"E3004: This package is for \\\"{}\\\" model; this is a \\\"\" + getprop(\"ro.product.model\") + \"\\\".\");",
+            conds.join(" || "),
+            o.models.join(",")
+        ),
+    ];
+    for ((p, _), size) in o.parts.iter().zip(sizes) {
+        let full = format!("{p}{}", o.slot);
+        let nd = o.fmt.file_name(p);
+        v.push(String::new());
+        v.push(format!("ui_print(\"Checking {full}...\");"));
+        v.push(format!(
+            "!less_than_int(block_device_size(map_logical_partition(\"{full}\")), \"{size}\") || abort(\"E3005: {full} is smaller than the {size}-byte image\");"
+        ));
+        v.push(format!("ui_print(\"Patching {full} image unconditionally...\");"));
+        v.push("show_progress(0.900000, 0);".into());
+        v.push(format!(
+            "block_image_update(map_logical_partition(\"{full}\"), package_extract_file(\"{p}.transfer.list\"), \"{nd}\", \"{p}.patch.dat\") ||"
+        ));
+        v.push(format!("  abort(\"E1001: Failed to update {full} image.\");"));
+    }
+    v.push("set_progress(1.000000);".into());
+    v.push("ui_print(\"Done.\");".into());
+    v.join("\n")
+}
+
+/// Writes a partial zip (see [`PartialOptions`]) to `zip`, staging in `stage`.
+pub fn partial_zip(o: &PartialOptions, zip: &Path, stage: &Path) -> PResult<()> {
+    if o.parts.is_empty() {
+        return Err(PError::Config("a partial zip needs at least one partition".into()));
+    }
+    if stage.exists() {
+        io(stage, std::fs::remove_dir_all(stage))?;
+    }
+    io(stage, std::fs::create_dir_all(stage))?;
+    let mut sizes = Vec::new();
+    for (p, img) in &o.parts {
+        sizes.push(io(img, std::fs::metadata(img))?.len());
+        write_block_ota(img, stage, p, &o.fmt)?;
+    }
+    let ub = stage.join("META-INF/com/google/android/update-binary");
+    io(&ub, std::fs::create_dir_all(ub.parent().unwrap()))?;
+    let mut bin = io(&o.updater, std::fs::read(&o.updater))?;
+    if let NewData::Tbp { key } = &o.fmt {
+        inject_tbp_key(&mut bin, key).map_err(|e| PError::Config(format!("{}: {e}", o.updater.display())))?;
+    }
+    io(&ub, std::fs::write(&ub, bin))?;
+    let us = stage.join("META-INF/com/google/android/updater-script");
+    io(&us, std::fs::write(&us, partial_updater_script(o, &sizes)))?;
+    zip_dir(stage, zip)?;
+    io(stage, std::fs::remove_dir_all(stage))?;
+    Ok(())
+}
+
 /// Copies the contents of `src` into `dst` (merging, overwriting files).
 pub fn copy_contents(src: &Path, dst: &Path) -> PResult<()> {
     io(dst, std::fs::create_dir_all(dst))?;
@@ -622,7 +707,12 @@ fn dynamic_zip_extras(dir: &Path, stage: &Path) -> PResult<Vec<(String, String)>
 
 /// `DEVICE_RELEASE_NEW_DATA_FORMAT` (`tbp` when unset) with its key.
 pub fn new_data_format(r: &Recipe, key: Option<&Path>) -> PResult<NewData> {
-    let v = r.device_cfg.get("DEVICE_RELEASE_NEW_DATA_FORMAT").map(|v| v.to_lowercase());
+    parse_new_data_format(r.device_cfg.get("DEVICE_RELEASE_NEW_DATA_FORMAT").map(String::as_str), key)
+}
+
+/// `tbp` (default when `value` is `None`) or `br`; `tbp` reads the key at `key`.
+pub fn parse_new_data_format(value: Option<&str>, key: Option<&Path>) -> PResult<NewData> {
+    let v = value.map(|v| v.to_lowercase());
     match v.as_deref().unwrap_or("tbp") {
         "br" => Ok(NewData::Br),
         "tbp" => {

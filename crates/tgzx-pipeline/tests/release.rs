@@ -9,7 +9,8 @@ use common::*;
 use tgzx_pipeline::recipe::load;
 use tgzx_pipeline::release::{
     extract_tbp_key, finish, img2sdat, init_tbp_key, inject_tbp_key, key_fingerprint, op_list, read_tbp_key,
-    rebuild_from_ota, updater_script, FinishOptions, OtaPart, TbpReader, TbpWriter, KEY_SLOT_MAGIC,
+    partial_zip, rebuild_from_ota, updater_script, FinishOptions, NewData, OtaPart, PartialOptions, TbpReader, TbpWriter,
+    KEY_SLOT_MAGIC,
 };
 use tgzx_pipeline::PError;
 
@@ -517,4 +518,74 @@ fn unknown_new_data_format_is_refused() {
         Err(PError::Config(m)) => assert!(m.contains("DEVICE_RELEASE_NEW_DATA_FORMAT"), "{m}"),
         other => panic!("{:?}", other.map(|_| ())),
     }
+}
+
+fn partial_opts(t: &Path, fmt: NewData) -> (PartialOptions, PathBuf) {
+    let img = t.join("vendor.img");
+    let mut b = vec![0u8; BS * 5];
+    b[BS..BS + 6].copy_from_slice(b"vendor");
+    std::fs::write(&img, &b).unwrap();
+    let tpl = t.join("update-binary");
+    std::fs::write(&tpl, updater_template()).unwrap();
+    let o = PartialOptions {
+        models: vec!["A75".into(), "A750".into()],
+        label: "vendor for inoia75".into(),
+        date: "06/12/2026".into(),
+        slot: "_b".into(),
+        parts: vec![("vendor".into(), img.clone())],
+        fmt,
+        updater: tpl,
+    };
+    (o, img)
+}
+
+#[test]
+fn partial_zip_writes_one_partition_of_a_slot() {
+    let t = tempfile::tempdir().unwrap();
+    let (o, img) = partial_opts(t.path(), NewData::Tbp { key: KEY });
+    let z = t.path().join("vendor_b.zip");
+    partial_zip(&o, &z, &t.path().join("stage")).unwrap();
+    assert!(!t.path().join("stage").exists(), "staging removed");
+    let names: Vec<String> = zip_names(&z).into_iter().filter(|n| !n.ends_with('/')).collect();
+    assert_eq!(
+        names,
+        vec![
+            "META-INF/com/google/android/update-binary",
+            "META-INF/com/google/android/updater-script",
+            "vendor.patch.dat",
+            "vendor.tbp",
+            "vendor.transfer.list",
+        ]
+    );
+    let us = String::from_utf8(zip_read(&z, "META-INF/com/google/android/updater-script")).unwrap();
+    assert!(!us.contains("update_dynamic_partitions") && !us.contains("op_list"), "{us}");
+    assert!(!us.contains("slot_suffix"), "no slot assert: {us}");
+    assert!(!us.contains("/dev/block/by-name"), "no raw writes: {us}");
+    assert!(us.contains("getprop(\"ro.product.model\") == \"A75\""), "{us}");
+    assert!(us.contains(&format!(
+        "!less_than_int(block_device_size(map_logical_partition(\"vendor_b\")), \"{}\") || abort(", 5 * BS
+    )), "{us}");
+    let size_check = us.find("block_device_size").unwrap();
+    let write = us.find(
+        "block_image_update(map_logical_partition(\"vendor_b\"), package_extract_file(\"vendor.transfer.list\"), \"vendor.tbp\", \"vendor.patch.dat\") ||"
+    ).expect(&us);
+    assert!(size_check < write);
+    let ub = zip_read(&z, "META-INF/com/google/android/update-binary");
+    assert_eq!(extract_tbp_key(&ub).unwrap(), Some(KEY), "same key injection as the full zip");
+    assert_eq!(std::fs::read(&o.updater).unwrap(), updater_template(), "template untouched");
+    let back = t.path().join("back.img");
+    rebuild_from_ota(&z, "vendor", Some(&KEY), &back).unwrap();
+    assert_eq!(std::fs::read(back).unwrap(), std::fs::read(img).unwrap());
+}
+
+#[test]
+fn partial_zip_br_and_no_slot() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut o, _) = partial_opts(t.path(), NewData::Br);
+    o.slot = String::new();
+    let z = t.path().join("vendor.zip");
+    partial_zip(&o, &z, &t.path().join("stage")).unwrap();
+    let us = String::from_utf8(zip_read(&z, "META-INF/com/google/android/updater-script")).unwrap();
+    assert!(us.contains("map_logical_partition(\"vendor\")") && us.contains("\"vendor.new.dat.br\""), "{us}");
+    assert_eq!(zip_read(&z, "META-INF/com/google/android/update-binary"), updater_template());
 }
