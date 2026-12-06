@@ -25,7 +25,7 @@ pub const TBP_MAGIC: &[u8; 4] = b"TBP1";
 pub const TBP_VERSION: u8 = 1;
 /// Header bytes before the encrypted brotli stream.
 pub const TBP_HEADER: usize = 17;
-/// Key slot of our updater (see resources `common/global/release/updater/`): this magic,
+/// Key slot of our updater (format and layout: the updater README): this magic,
 /// mask A (32), mask B (32), flags (u32 LE, 1 = key present). The key is
 /// `A ^ B ^ KEY_SLOT_CONST`. The template ships with an empty slot; every zip gets a copy
 /// with the builder's key written into it.
