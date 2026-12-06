@@ -4,6 +4,7 @@ mod key;
 mod make;
 mod ota;
 mod sh;
+mod tools;
 mod utils;
 
 #[derive(Parser)]
@@ -34,6 +35,11 @@ enum Command {
         #[command(subcommand)]
         cmd: key::KeyCommand,
     },
+    /// External tools the recipe scripts run (APKEditor, apktool, smali, java, ...)
+    Tools {
+        #[command(subcommand)]
+        cmd: tools::ToolsCommand,
+    },
 }
 
 fn main() {
@@ -43,6 +49,7 @@ fn main() {
         Command::Make(a) => make::run(a, cli.json),
         Command::Key { cmd } => key::run(cmd, cli.json),
         Command::OtaZip(a) => ota::run(a, cli.json),
+        Command::Tools { cmd } => tools::run(cmd, cli.json),
         Command::Sh(a) => match sh::run(a, cli.json) {
             Ok(0) => Ok(()),
             Ok(code) => std::process::exit(code),

@@ -17,6 +17,12 @@ tgzx-workspace = { path = "../crates/tgzx-workspace" }
 tgzx-sh = { path = "../crates/tgzx-sh" }
 tgzx-pipeline = { path = "../crates/tgzx-pipeline" }
 tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+md-5 = "0.10"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+ureq = { version = "2", default-features = false, features = ["tls"] }
 
 [dev-dependencies]
 zip = { version = "2", default-features = false, features = ["deflate"] }

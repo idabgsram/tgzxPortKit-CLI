@@ -1,0 +1,110 @@
+{
+  "tools": [
+    {
+      "name": "apkeditor",
+      "title": "APKEditor",
+      "homepage": "https://github.com/REAndroid/APKEditor",
+      "version": "1.4.9",
+      "needed_by": "recipe patch scripts (java -jar .../apkeditor/APKEditor.jar d|b -i ... -o ...)",
+      "java": true,
+      "files": ["apkeditor/APKEditor.jar"],
+      "version_args": ["--version"],
+      "downloads": [
+        {
+          "url": "https://github.com/REAndroid/APKEditor/releases/download/V1.4.9/APKEditor-1.4.9.jar",
+          "sha256": "a9cd40df818845456be6d696de6110c89edf4b0a0580cb83438ed6b25a366e67",
+          "dest": "apkeditor/APKEditor.jar"
+        }
+      ]
+    },
+    {
+      "name": "apktool",
+      "title": "Apktool",
+      "homepage": "https://github.com/iBotPeaches/Apktool",
+      "version": "3.0.3",
+      "needed_by": "recipe patch scripts (java -jar .../apktool/apktool.jar)",
+      "java": true,
+      "files": ["apktool/apktool.jar"],
+      "version_args": ["--version"],
+      "downloads": [
+        {
+          "url": "https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar",
+          "sha256": "dbf930b076c6b9be08d57c449cacefc3bdd6b71ebd59b3066fc0e1f5b14f9423",
+          "dest": "apktool/apktool.jar"
+        }
+      ]
+    },
+    {
+      "name": "smali",
+      "aliases": ["baksmali"],
+      "title": "smali / baksmali",
+      "homepage": "https://github.com/JesusFreke/smali",
+      "version": "2.2.5",
+      "needed_by": "recipe patch scripts (java -jar .../smali/smali.jar, .../smali/baksmali.jar)",
+      "java": true,
+      "files": ["smali/smali.jar", "smali/baksmali.jar"],
+      "version_args": ["--version"],
+      "downloads": [
+        {
+          "url": "https://bitbucket.org/JesusFreke/smali/downloads/smali-2.2.5.jar",
+          "sha256": "7bd1677594b917f6c538b7ac7e8958294a94ec95e99efecda5aee935060138b6",
+          "dest": "smali/smali.jar"
+        },
+        {
+          "url": "https://bitbucket.org/JesusFreke/smali/downloads/baksmali-2.2.5.jar",
+          "sha256": "e12c5c9c140ee63487037ad8dc6d5ebd43c0185e1a56524f554d0a845240ec06",
+          "dest": "smali/baksmali.jar"
+        }
+      ]
+    },
+    {
+      "name": "aik",
+      "aliases": ["aik-linux"],
+      "title": "Android Image Kitchen (Linux)",
+      "homepage": "https://xdaforums.com/t/tool-android-image-kitchen-unpack-repack-kernel-ramdisk-win-android-linux-mac.2073775/",
+      "version": "3.8",
+      "needed_by": "scripts that unpack or repack boot images (.../AIK-Linux/unpackimg.sh, repackimg.sh, cleanup.sh)",
+      "files": ["AIK-Linux/unpackimg.sh", "AIK-Linux/repackimg.sh", "AIK-Linux/cleanup.sh"],
+      "executable": ["AIK-Linux/unpackimg.sh", "AIK-Linux/repackimg.sh", "AIK-Linux/cleanup.sh", "AIK-Linux/bin/linux"],
+      "downloads": [
+        {
+          "url": "https://xdaforums.com/attachments/aik-linux-v3-8-all-tar-gz.5300923/",
+          "file_name": "AIK-Linux-v3.8-ALL.tar.gz",
+          "md5": "36eb592b1dbef0c6c4bb96cd6e6524a6",
+          "unpack": "tar.gz",
+          "strip_top_dir": true,
+          "dest": "AIK-Linux",
+          "manual": true
+        }
+      ]
+    },
+    {
+      "name": "java",
+      "title": "Java runtime (17 or newer)",
+      "needed_by": "every java -jar call in recipe scripts",
+      "detect": { "programs": ["java"], "version_args": ["-version"], "min_major": 17 },
+      "hint": "install a Java runtime 17 or newer, e.g. `sudo apt install openjdk-21-jre-headless` (Debian/Ubuntu), `sudo dnf install java-21-openjdk-headless` (Fedora) or Temurin from https://adoptium.net"
+    },
+    {
+      "name": "zipalign",
+      "title": "zipalign",
+      "needed_by": "optional: tgzx sh has its own zipalign; only for running recipe scripts by hand",
+      "detect": { "programs": ["zipalign"], "version_args": [] },
+      "hint": "`sudo apt install zipalign`, or the build-tools of the Android SDK"
+    },
+    {
+      "name": "apksigner",
+      "title": "apksigner",
+      "needed_by": "optional: overlay build.sh scripts run by hand",
+      "detect": { "programs": ["apksigner"], "version_args": ["--version"] },
+      "hint": "`sudo apt install apksigner`, or the build-tools of the Android SDK"
+    },
+    {
+      "name": "7z",
+      "title": "7-Zip",
+      "needed_by": "optional: not used by tgzx make",
+      "detect": { "programs": ["7z", "7zz", "7za"], "version_args": [] },
+      "hint": "`sudo apt install 7zip` (or p7zip-full), or https://www.7-zip.org"
+    }
+  ]
+}

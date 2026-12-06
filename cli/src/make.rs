@@ -22,7 +22,7 @@ pub struct MakeArgs {
     /// Work dir for inputs, workspaces, output and logs
     #[arg(long, default_value = "work")]
     work: PathBuf,
-    /// Tools dir passed to recipe scripts (default: <resources>/../tools/<os>/<arch>)
+    /// Tools dir passed to recipe scripts (default: the cache dir of `tgzx tools fetch`)
     #[arg(long)]
     tools: Option<PathBuf>,
     /// Keep the partition workspaces after the build
@@ -34,21 +34,14 @@ pub struct MakeArgs {
     tbp_key: Option<PathBuf>,
 }
 
-fn go_arch() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        a => a,
-    }
-}
-
 pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
-    let resources = a
-        .resources
-        .or_else(|| std::env::var_os("TGZX_RESOURCES").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("resources"));
-    let resources = std::fs::canonicalize(&resources).unwrap_or(resources);
-    let tools = a.tools.unwrap_or_else(|| resources.join("..").join("tools").join(std::env::consts::OS).join(go_arch()));
+    let resources = crate::tools::default_resources(a.resources);
+    let tools = match a.tools {
+        Some(t) => std::fs::canonicalize(&t).unwrap_or(t),
+        None => crate::tools::default_tools_dir()?,
+    };
+    // before any work: a missing jar would otherwise only show up as a patch that did nothing
+    crate::tools::ensure_for_build(&resources, &a.rom, &a.device, &tools)?;
     std::fs::create_dir_all(&a.work)?;
     let work = std::fs::canonicalize(&a.work)?;
     let tbp_key = a.tbp_key.or_else(tgzx_pipeline::release::default_tbp_key_path);
