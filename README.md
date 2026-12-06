@@ -1,24 +1,365 @@
 # tgzxPortKit
 
-tgzxPortKit ports Android ROMs between devices. It takes a **source ROM** (the firmware of
-another phone) and a **target device** (the phone that will run it) and builds a flashable
-`super.img` for the target, from the source's system-side partitions and the target's vendor
-side, following per-ROM and per-device recipes.
+tgzxPortKit is a command line tool (`tgzx`) for porting Android ROMs from one phone to
+another.
 
-It needs no root, no `mount` and no `sudo`, and is meant to run on Linux, macOS and Windows,
-on machines with little RAM. Supported: Android 12 and newer, Treble/GKI devices.
+You give it two things:
 
-## Status
+- a **source ROM**: the firmware of another phone, whose system you want to run;
+- a **target device**: the phone you want to run it on.
 
-Work in progress: the engine crates (image formats) are being built. See
+`tgzx` takes the system side of the source ROM (system, system_ext, product, ...) and the
+vendor side of your phone (vendor, odm, kernel modules, ...). It runs the recipe scripts
+that make them work together. Then it builds new partition images and, if you ask for it,
+a zip you can flash.
 
-## Build
+It does not need root, `sudo` or `mount`. All image work (ext4, EROFS, sparse images,
+super images, payload.bin, Samsung tar files) is built into the tool.
+
+Supported: Android 12 and newer, on Treble/GKI devices.
+
+## A few words first
+
+These words come up a lot in this README.
+
+- **Partition**: a named area of the phone's storage, like `system`, `vendor` or `boot`.
+  A ROM is mostly a set of partition images.
+- **Super partition**: on newer phones, `system`, `vendor`, `product` and friends are not
+  separate partitions. They all live inside one big partition called `super`. The
+  `super.img` file holds all of them plus a small table that says where each one is.
+- **Slot A/B**: many phones keep two copies of each partition, slot A and slot B (for
+  example `system_a` and `system_b`). The phone runs from one slot. An update can be
+  written to the other one. Phones without this are called "non-A/B".
+- **ext4** and **EROFS**: two file system formats for partition images. ext4 can be
+  changed on the phone, which is handy while testing. EROFS is read-only and compressed,
+  so it is smaller. Many recent stock ROMs use EROFS.
+- **Sparse image**: an image file where long runs of empty space are left out. It is
+  smaller on disk. `fastboot` can flash sparse images directly.
+- **Flashable zip**: a zip that you install from a custom recovery (for example TWRP or
+  OrangeFox). A small program inside the zip, the *updater*, writes the partitions.
+- **Recipe**: a folder with a config file and shell scripts that tells `tgzx` how to
+  handle one ROM or one device.
+
+## Install
+
+You need Rust (a recent stable version, from <https://rustup.rs>) and git.
 
 ```sh
-cargo build --release      # binary: target/release/tgzx
+git clone <this repo> tgzxPortKit-cli
+cd tgzxPortKit-cli
+cargo build --release
+```
+
+The program is now at `target/release/tgzx`. Copy it to a folder in your `PATH`, or
+install it with cargo:
+
+```sh
+cargo install --path cli
+```
+
+Check that it works:
+
+```sh
+tgzx --version
+tgzx --help
+```
+
+Every command has its own help, for example `tgzx make --help`.
+
+You also need the **recipes**: the resources folder with your ROM and device recipes. By
+default `tgzx` looks for a folder called `resources` in the current folder. You can also
+point to it with `--resources <dir>`, or set it once:
+
+```sh
+export TGZX_RESOURCES=/path/to/resources
+```
+
+## First-time setup
+
+### 1. External tools
+
+Most of the work is done by `tgzx` itself. But some recipe scripts patch Java code inside
+the ROM (for example `services.jar`). For that they run a few Java tools: APKEditor,
+apktool and smali/baksmali. They also need Java.
+
+See what you have:
+
+```sh
+tgzx tools check
+```
+
+For each tool it shows whether it was found, its version, what needs it, and how to fix
+it if it is missing. It also lists which recipe scripts use each tool.
+
+Download the tools:
+
+```sh
+tgzx tools fetch
+```
+
+This downloads fixed, tested versions from the official project pages. It checks each
+file against a known checksum (sha256) before using it. The files go to your cache folder,
+and nowhere else:
+
+- Linux: `~/.cache/tgzx/tools` (or `$XDG_CACHE_HOME/tgzx/tools`)
+- macOS: `~/Library/Caches/tgzx/tools`
+- Windows: `%LOCALAPPDATA%\tgzx\tools`
+
+You can fetch only some tools: `tgzx tools fetch apkeditor smali`. Use `--force` to
+download again.
+
+Some tools are not downloaded by `tgzx`. You install them with your system's package
+manager, and `tgzx tools check` tells you how:
+
+- **Java 17 or newer** (needed). For example `sudo apt install openjdk-21-jre-headless`.
+- zipalign, apksigner, 7z (optional; `tgzx make` does not need them).
+
+**Android Image Kitchen** (AIK) cannot be downloaded automatically, because its download
+site blocks scripts. If you need it, download `AIK-Linux-v3.8-ALL.tar.gz` in your browser
+from the AIK thread on XDA, then run:
+
+```sh
+tgzx tools fetch aik --file ~/Downloads/AIK-Linux-v3.8-ALL.tar.gz
+```
+
+`tgzx` checks the file and unpacks it into the cache folder.
+
+### 2. Your key
+
+Release zips keep the ROM data in an encrypted format called `.tbp` (more on that below).
+For this you need your own key. Create it once:
+
+```sh
+tgzx key init
+```
+
+The key is a small random file at `~/.config/tgzx/tbp.key` (or at the path in
+`$TGZX_TBP_KEY`). Only you can read it.
+
+**Back it up.** Copy the key file somewhere safe. If you lose it, you can make a new one,
+but it will be a different key. Zips you already built keep working, because each zip
+carries what it needs. But anything you build later will be made with the new key.
+
+To see which key you have without showing the key itself:
+
+```sh
+tgzx key show
+```
+
+This prints a short fingerprint (8 characters). `tgzx key init --force` replaces your key;
+only do that if you really mean it.
+
+## Build a ROM
+
+```sh
+tgzx make <rom> <device> <build type>
+```
+
+- `<rom>` is a folder name under `resources/sources/`.
+- `<device>` is a folder name under `resources/base_devices/sdk<N>/`.
+- `<build type>` is `debug` (the default) or `release`.
+
+For example:
+
+```sh
+tgzx make oneui_a16_a175f inoia75 debug
+```
+
+Before it starts, `make` checks that the tools its recipe scripts need are there. If one
+is missing, it stops right away and prints the exact `tgzx tools fetch ...` command to
+run.
+
+A build takes a while (often more than half an hour) and needs a lot of free disk space.
+`make` prints one line for each step, with the time so far.
+
+### debug or release?
+
+- **debug** is for testing on your own phone. Images are built as **ext4** (as set in the
+  device recipe), so you can still change files on the phone while you look for bugs.
+  You flash the images or the super image yourself.
+- **release** is for the public. Images are built as **EROFS**, which is smaller and
+  read-only, and `make` also builds the package the device recipe asks for, usually a
+  flashable zip.
+
+Which file system each build type uses comes from the device recipe's `config`
+(`DEVICE_IMAGE_OUTPUT_FILESYSTEM` for debug, `DEVICE_IMAGE_RELEASE_OUTPUT_FILESYSTEM` for
+release).
+
+### Where the output goes
+
+Everything goes into the work folder, `./work` by default (change it with `--work <dir>`):
+
+| Folder | What is in it |
+| --- | --- |
+| `work/out/<rom>_<device>_out/images/` | one image per partition, like `system.img` |
+| `work/out/<rom>_<device>_out/super.img` | the super image, as a sparse image (when the device recipe builds one) |
+| `work/out/<rom>_<device>_out/*.zip` | the release zip (release builds) |
+| `work/inputs/` | partition images taken out of the firmware files, kept for the next build |
+| `work/logs/` | logs, for example of the SELinux policy check |
+| `work/build/` | temporary workspaces; removed after a good build (keep them with `--keep-work`) |
+
+At the end `make` prints the path of each image, the super image and the zip.
+
+Other useful options: `--tools <dir>` to use a tools folder of your own instead of the
+cache folder, `--tbp-key <file>` to use another key, `--json` for output a script can read.
+
+## The release zip
+
+With `release`, and when the device recipe says `DEVICE_BUILD_OUTPUT=dynamic_zip`, `make`
+builds a flashable zip named like `<rom>_<date>_<device>_release_ota.zip`.
+
+In simple terms, the zip contains:
+
+- the **updater**, the program that runs in recovery and does the work;
+- the **updater script**, which checks that the phone is the right model and then lists
+  what to write;
+- for each partition, a **transfer list** (which blocks to write) and the partition data;
+- a list of changes for the super partition (it removes the old partitions of the slot and
+  adds the new ones with their new sizes);
+- extra images from the recipe, like `boot.img`, that are written as they are.
+
+**The `.tbp` data.** By default the partition data is stored as `.tbp` files. That is
+compressed data, encrypted with your key. The key is stored inside the zip's own updater,
+so **the `.tbp` data can only be installed with the updater of that same zip**. Common
+tools that unpack ROM zips cannot open it. This keeps people from simply taking the
+images out of your zip and reusing them. It is not unbreakable: someone with enough time
+and skill could still get the data out. Think of it as a lock on the door, not a safe.
+
+Because each zip is built with your key, **a zip you build is yours**. It also means you
+should keep your key to yourself and keep a backup (see above).
+
+If a device recipe sets `DEVICE_RELEASE_NEW_DATA_FORMAT=br`, the data is stored as plain
+brotli files (`.new.dat.br`) instead, with no key.
+
+**Slots.** By default the zip does not name a slot. The updater finds out which slot the
+phone is running when you flash it, and writes that slot (or no slot on a non-A/B phone).
+A device recipe can name a fixed slot with `DEVICE_RELEASE_TARGET_SLOT=a` or `b`.
+
+Some device recipes ask for `super_zip` instead. Then the zip simply contains the output
+folder (images and super image) plus the files in the device recipe's
+`release/super_zip/` folder.
+
+## Update a single partition: `tgzx ota-zip`
+
+Sometimes you only changed one partition, for example `vendor`, and do not want to flash
+the whole ROM again. `ota-zip` builds a small flashable zip that rewrites only the
+partitions you name. It does not change the super partition's table, so each partition
+must already exist on the phone and be big enough for the new image.
+
+```sh
+tgzx ota-zip inoia75 --only vendor=work/out/oneui_a16_a175f_inoia75_out/images/vendor.img --out vendor-update.zip
+```
+
+- The first argument is the device recipe (used for the model check and the data format).
+- `--only NAME=IMAGE` names a partition and its raw image. You can repeat it.
+- `--out` is the zip to write.
+- `--slot auto|a|b`: by default (`auto`) the updater writes the slot the phone is running.
+  With `a` or `b` it writes that slot, whichever slot is running.
+- `--format tbp|br`: the data format (default: the device recipe's, else `tbp`, which
+  uses your key).
+
+## Run a recipe script: `tgzx sh`
+
+Recipe scripts are written in shell, but `tgzx` runs them with its own built-in shell.
+This works the same on every system and only lets a script change the folders you allow.
+You can run one script by hand, which is handy when you write or fix a patch:
+
+```sh
+tgzx sh path/to/script.sh arg1 arg2 --ws <workspace dir> --resources <resources dir>
+```
+
+- `--ws <dir>`: a workspace the script may change (repeatable). Make one from an image with
+  `tgzx utils unpack`.
+- `--resources <dir>`: a read-only folder that scripts may read from and run other scripts
+  from, like the recipes folder or the tools folder (repeatable).
+- `--cwd <dir>`: the folder the script starts in.
+
+To only check scripts for mistakes, without running them:
+
+```sh
+tgzx sh --check resources/sources/oneui_a16_a175f
+```
+
+This reports syntax errors and commands the built-in shell does not have.
+
+## Image tools: `tgzx utils`
+
+Small tools for working with images by hand:
+
+| Command | What it does |
+| --- | --- |
+| `info` | shows what an image is (super, ext4, EROFS, payload; raw or sparse) |
+| `lpunpack` | takes the partitions out of a super image |
+| `lpmake` | builds a super image (same options as AOSP `lpmake`) |
+| `simg2img` / `img2simg` | turns a sparse image into a raw one, and back |
+| `convert` | converts an image between ext4 and EROFS |
+| `ls` / `cat` | lists a folder of an image / prints one file of it |
+| `unpack` / `repack` | unpacks an ext4 or EROFS image into a workspace folder, and builds an image from it again |
+
+Run `tgzx utils <command> --help` for the options.
+
+## How the recipes folder is laid out
+
+```text
+resources/
+  sources/<rom>/                 the source ROM
+    config                       SOURCE_* settings
+    images/                      the source firmware (or its partition images)
+    <partition>.sh               scripts for each partition, e.g. system.sh
+    <partition>.<device>.sh      scripts only for one target device
+    excludes/                    lists of files to remove, e.g. system.list
+  base_devices/sdk<N>/<device>/  the target device (N = Android SDK level of the source)
+    config                       DEVICE_* settings (super size, slots, file systems, output)
+    images/                      the stock firmware of your phone
+    <partition>.sh               device scripts
+    release/                     extra files for the release zip
+  common/
+    global/                      scripts that run for every build, and the zip template
+    sdk<N>/                      scripts for one Android version
+    patches/                     shared patch scripts that recipes call
+```
+
+Recipe scripts get the tools folder as an argument and call tools by their path inside it,
+for example `$toolsDirectory/apkeditor/APKEditor.jar`. The cache folder that
+`tgzx tools fetch` fills uses exactly these paths.
+
+## When something goes wrong
+
+**"tools needed by this build are missing"**
+A recipe script uses a tool that is not in the tools folder. Run the
+`tgzx tools fetch ...` command printed at the end of the message. If it says Java is
+missing or too old, install Java 17 or newer. `tgzx tools check` shows the full picture.
+
+**"no tbp key. ... run `tgzx key init`"**
+You are building a release zip (or an `ota-zip`) with `.tbp` data, but you have no key
+yet. Run `tgzx key init`, back up the key file, and build again. If your key is somewhere
+else, use `--tbp-key <file>` or set `TGZX_TBP_KEY`.
+
+**"built partitions need N bytes of super ..., more than DEVICE_SUPER_SIZE"** (or
+"partitions need ... more than DEVICE_SUPER_SIZE")
+The new images do not fit in your phone's super partition. The number after
+`DEVICE_SUPER_SIZE` is how much space there is. Some ways to make the images smaller:
+
+- build with `release`: EROFS images are much smaller than ext4;
+- remove apps and files you do not need, by adding them to the exclude lists in
+  `sources/<rom>/excludes/`;
+- check that `DEVICE_SUPER_SIZE` in the device `config` matches your phone's real super
+  partition size.
+
+**"configuration not found"**
+`tgzx` could not find the ROM or device recipe. Check the names, and check that
+`--resources` (or `TGZX_RESOURCES`) points to your recipes folder.
+
+**A patch script fails**
+Run that script alone with `tgzx sh` (see above) to see its full output. Make sure
+`tgzx tools check` shows all tools as `ok`.
+
+## For developers
+
+```sh
 cargo test --workspace
 ```
 
 ## License
 
-MIT, see `LICENSE`.
+MIT, see `LICENSE`. Notices for code from other projects are in `THIRD_PARTY.md`.
