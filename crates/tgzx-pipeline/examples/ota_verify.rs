@@ -1,5 +1,5 @@
 //! Host check of a dynamic zip: rebuilds every partition from `<p>.transfer.list` and its
-//! new data (`<p>.tbp` decrypted with the key, or brotli) like sdat2img, and compares the
+//! new data (`<p>.tbp` version 1 or 2 decrypted with the key, or brotli) like sdat2img, and compares the
 //! sha256 with the source image `<images>/<p>.img`.
 //!
 //! cargo run --release -p tgzx-pipeline --example ota_verify -- ZIP IMAGES_DIR SCRATCH_DIR [KEY]

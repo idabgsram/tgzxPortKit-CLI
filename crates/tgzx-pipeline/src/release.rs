@@ -23,7 +23,8 @@ pub const NEW_CHUNK: usize = 1024;
 /// brotli stream XORed with ChaCha20 (IETF, block counter from 0).
 pub const TBP_MAGIC: &[u8; 4] = b"TBP1";
 pub const TBP_VERSION: u8 = 1;
-/// Header bytes before the encrypted brotli stream.
+/// Header bytes of version 1 before the encrypted brotli stream (also the part of the
+/// version 2 header before the chunk size). New files are version 2: [`crate::tbp`].
 pub const TBP_HEADER: usize = 17;
 /// Key slot of our updater (format and layout: the updater README): this magic,
 /// mask A (32), mask B (32), flags (u32 LE, 1 = key present). The key is
@@ -118,7 +119,8 @@ pub fn extract_tbp_key(bin: &[u8]) -> PResult<Option<[u8; 32]>> {
 pub enum NewData {
     /// `<p>.new.dat.br`: plain brotli, read by any AOSP updater.
     Br,
-    /// `<p>.tbp`: brotli encrypted with ChaCha20, read only by our updater.
+    /// `<p>.tbp`: version 2, independent brotli frames of 16 MiB raw data compressed in
+    /// parallel, encrypted with ChaCha20 ([`crate::tbp`]); read only by our updater.
     Tbp { key: [u8; 32] },
 }
 
@@ -153,7 +155,8 @@ fn chacha(key: &[u8; 32], nonce: &[u8; 12]) -> chacha20::ChaCha20 {
     chacha20::ChaCha20::new(key.into(), nonce.into())
 }
 
-/// Writes the `.tbp` header, then encrypts everything written through it.
+/// Writes a version 1 `.tbp` header, then encrypts everything written through it (one
+/// brotli stream; new files use the chunked version 2, [`crate::tbp::TbpV2Writer`]).
 pub struct TbpWriter<W: Write> {
     inner: W,
     cipher: chacha20::ChaCha20,
@@ -429,27 +432,35 @@ pub fn img2sdat(img: &Path, new_dat: &mut dyn Write) -> PResult<String> {
     Ok(out)
 }
 
+/// [`write_block_ota`] for several `(name, image)` pairs at once, one thread per partition
+/// (the `.tbp` frames of all of them share one compression pool). Returns the new-data file
+/// names in input order.
+pub fn write_block_otas(parts: &[(String, PathBuf)], dir: &Path, fmt: &NewData) -> PResult<Vec<String>> {
+    std::thread::scope(|s| {
+        let hs: Vec<_> = parts.iter().map(|(p, img)| s.spawn(move || write_block_ota(img, dir, p, fmt))).collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(PError::Config("packaging thread panicked".into())))).collect()
+    })
+}
+
 /// `<dir>/<name>.transfer.list`, the new data (brotli quality 6, `<name>.new.dat.br`
-/// or encrypted `<name>.tbp`) and an empty `<name>.patch.dat` for one raw image.
-/// Returns the new-data file name.
+/// as one stream, or `<name>.tbp` version 2 compressed in parallel) and an empty
+/// `<name>.patch.dat` for one raw image. Returns the new-data file name.
 pub fn write_block_ota(img: &Path, dir: &Path, name: &str, fmt: &NewData) -> PResult<String> {
     let file_name = fmt.file_name(name);
     let nd = dir.join(&file_name);
     let file = BufWriter::with_capacity(1 << 20, io(&nd, File::create(&nd))?);
     let list = match fmt {
         NewData::Br => {
-            let mut enc = brotli::CompressorWriter::new(file, 1 << 16, 6, 22);
+            let mut enc = brotli::CompressorWriter::new(file, 1 << 16, crate::tbp::BROTLI_QUALITY, crate::tbp::BROTLI_LGWIN);
             let list = img2sdat(img, &mut enc)?;
             io(&nd, enc.flush())?;
             io(&nd, enc.into_inner().flush())?;
             list
         }
         NewData::Tbp { key } => {
-            let tbp = io(&nd, TbpWriter::with_random_nonce(file, key))?;
-            let mut enc = brotli::CompressorWriter::new(tbp, 1 << 16, 6, 22);
-            let list = img2sdat(img, &mut enc)?;
-            io(&nd, enc.flush())?;
-            io(&nd, enc.into_inner().into_inner().flush())?;
+            let mut w = crate::tbp::TbpV2Writer::with_random_nonce(file, key)?;
+            let list = img2sdat(img, &mut w)?;
+            io(&nd, io(&nd, w.finish())?.flush())?;
             list
         }
     };
@@ -461,7 +472,7 @@ pub fn write_block_ota(img: &Path, dir: &Path, name: &str, fmt: &NewData) -> PRe
 }
 
 /// sdat2img for a dynamic zip: rebuilds partition `part` from `<part>.transfer.list` and
-/// its new data (`<part>.tbp` with `key`, `<part>.new.dat.br`, `<part>.image.7z` or a
+/// its new data (`<part>.tbp` version 1 or 2 with `key`, `<part>.new.dat.br`, `<part>.image.7z` or a
 /// plain `<part>.new.dat`) into `out`. Fails when the data does not decode or does not
 /// match the list exactly.
 pub fn rebuild_from_ota(zip: &Path, part: &str, key: Option<&[u8; 32]>, out: &Path) -> PResult<()> {
@@ -477,7 +488,7 @@ pub fn rebuild_from_ota(zip: &Path, part: &str, key: Option<&[u8; 32]>, out: &Pa
     let entry = a.by_name(&pick).map_err(zerr)?;
     let mut data: Box<dyn Read> = if pick.ends_with(".tbp") {
         let key = key.ok_or_else(|| PError::Config(format!("{pick}: a tbp key is needed")))?;
-        Box::new(brotli::Decompressor::new(TbpReader::new(entry, key)?, 1 << 16))
+        crate::tbp::tbp_new_data_reader(entry, key)?
     } else if pick.ends_with(".new.dat") {
         Box::new(entry)
     } else {
@@ -721,10 +732,10 @@ pub fn partial_zip(o: &PartialOptions, zip: &Path, stage: &Path) -> PResult<()> 
     }
     io(stage, std::fs::create_dir_all(stage))?;
     let mut sizes = Vec::new();
-    for (p, img) in &o.parts {
+    for (_, img) in &o.parts {
         sizes.push(io(img, std::fs::metadata(img))?.len());
-        write_block_ota(img, stage, p, &o.fmt)?;
     }
+    write_block_otas(&o.parts, stage, &o.fmt)?;
     let ub = stage.join("META-INF/com/google/android/update-binary");
     io(&ub, std::fs::create_dir_all(ub.parent().unwrap()))?;
     let mut bin = io(&o.updater, std::fs::read(&o.updater))?;
@@ -754,8 +765,16 @@ pub fn copy_contents(src: &Path, dst: &Path) -> PResult<()> {
     Ok(())
 }
 
+/// File names whose data is compressed already; [`zip_dir`] stores them instead of
+/// deflating them again.
+pub fn is_precompressed(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    [".tbp", ".br", ".7z", ".zip", ".gz", ".xz", ".lz4", ".zst", ".bz2", ".apk"].iter().any(|e| n.ends_with(e))
+}
+
 /// Zips the contents of `dir` (not `dir` itself) into `zip`, skipping `zip` when it is
-/// inside `dir`. Directories get their own entries; files are deflated.
+/// inside `dir`. Directories get their own entries; files are deflated, except those that
+/// are compressed already ([`is_precompressed`]), which are stored.
 pub fn zip_dir(dir: &Path, zip: &Path) -> PResult<()> {
     let tmp = zip.with_extension("zip.part");
     let f = BufWriter::new(io(&tmp, File::create(&tmp))?);
@@ -763,6 +782,7 @@ pub fn zip_dir(dir: &Path, zip: &Path) -> PResult<()> {
     let opt = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .large_file(true);
+    let stored = opt.compression_method(zip::CompressionMethod::Stored);
     let zerr = |e: zip::result::ZipError| PError::Io { path: zip.to_path_buf(), err: std::io::Error::other(e) };
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -777,7 +797,8 @@ pub fn zip_dir(dir: &Path, zip: &Path) -> PResult<()> {
                 w.add_directory(format!("{rel}/"), opt).map_err(zerr)?;
                 stack.push(p);
             } else {
-                w.start_file(rel, opt).map_err(zerr)?;
+                let o = if is_precompressed(&rel) { stored } else { opt };
+                w.start_file(rel, o).map_err(zerr)?;
                 let mut r = io(&p, File::open(&p))?;
                 io(&p, std::io::copy(&mut r, &mut w))?;
             }
@@ -850,9 +871,8 @@ fn dynamic_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &F
         io(&stage, std::fs::remove_dir_all(&stage))?;
     }
     io(&stage, std::fs::create_dir_all(&stage))?;
-    for p in &names {
-        write_block_ota(&images[p], &stage, p, &fmt)?;
-    }
+    let jobs: Vec<(String, PathBuf)> = names.iter().map(|p| (p.clone(), images[p].clone())).collect();
+    write_block_otas(&jobs, &stage, &fmt)?;
     let template = r.resources.join("common/global/release/dynamic_zip");
     if !template.is_dir() {
         return Err(PError::Config(format!("{}: release template missing", template.display())));

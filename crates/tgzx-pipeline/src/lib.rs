@@ -8,6 +8,7 @@ pub mod recipe;
 pub mod release;
 pub mod scripts;
 pub mod stage;
+pub mod tbp;
 
 pub use recipe::{load, Inputs, Recipe};
 

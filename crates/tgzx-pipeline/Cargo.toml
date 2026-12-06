@@ -13,6 +13,7 @@ brotli = "7"
 lz4_flex = "0.11"
 chacha20 = "0.9"
 getrandom = "0.2"
+rayon = "1"
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 

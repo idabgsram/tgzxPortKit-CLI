@@ -12,6 +12,7 @@ use tgzx_pipeline::release::{
     partial_zip, rebuild_from_ota, updater_script, check_auto_names, FinishOptions, NewData, OtaPart, PartialOptions,
     TargetSlot, TbpReader, TbpWriter, KEY_SLOT_MAGIC,
 };
+use tgzx_pipeline::tbp::{tbp_new_data_reader, Compressor, TbpV2Writer, TBP_CHUNK, TBP_HEADER_V2};
 use tgzx_pipeline::PError;
 
 const BS: usize = 4096;
@@ -279,6 +280,108 @@ fn tbp_round_trip_and_wrong_key() {
     assert!(bad.map(|d| d != data).unwrap_or(true), "a wrong key must not give the data back");
 }
 
+/// A version 2 file of `data` with `chunk`-byte frames, written by `jobs` threads.
+fn tbp_v2(data: &[u8], chunk: usize, jobs: usize, key: &[u8; 32]) -> Vec<u8> {
+    let comp = std::sync::Arc::new(Compressor::new(jobs).unwrap());
+    let mut w = TbpV2Writer::new(Vec::new(), key, [9u8; 12], chunk, comp.clone()).unwrap();
+    // odd write sizes: frames are cut by the writer, not by the caller
+    for piece in data.chunks(5000) {
+        std::io::Write::write_all(&mut w, piece).unwrap();
+    }
+    w.finish().unwrap()
+}
+
+fn read_all(enc: &[u8], key: &[u8; 32]) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    tbp_new_data_reader(enc, key).map_err(std::io::Error::other)?.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+/// `n` 4096-byte blocks of compressible but distinct data.
+fn blocks(n: usize) -> Vec<u8> {
+    let mut d = Vec::with_capacity(n * BS);
+    for i in 0..n * BS / 16 {
+        d.extend_from_slice(format!("{:015}\n", i * 7919 % 100_003).as_bytes());
+    }
+    d
+}
+
+#[test]
+fn tbp_v2_round_trip_frames_and_wrong_key() {
+    let data = blocks(37);
+    for (chunk, jobs) in [(8192, 1), (16384, 4), (65536, 3), (TBP_CHUNK, 2)] {
+        let enc = tbp_v2(&data, chunk, jobs, &KEY);
+        assert_eq!(&enc[..5], b"TBP1\x02");
+        assert_eq!(u32::from_le_bytes(enc[17..21].try_into().unwrap()) as usize, chunk);
+        assert_eq!(read_all(&enc, &KEY).unwrap(), data, "chunk {chunk}");
+        // ciphertext: no plain frame header after the file header
+        let first = u32::from_le_bytes(enc[TBP_HEADER_V2 + 4..TBP_HEADER_V2 + 8].try_into().unwrap()) as usize;
+        assert_ne!(first, chunk.min(data.len()), "frame header is encrypted");
+        let mut wrong = KEY;
+        wrong[0] ^= 1;
+        assert!(read_all(&enc, &wrong).is_err(), "wrong key, chunk {chunk}");
+    }
+    // the same frames whatever the thread count
+    assert_eq!(tbp_v2(&data, 16384, 1, &KEY), tbp_v2(&data, 16384, 8, &KEY));
+    // empty data: just the end marker
+    let empty = tbp_v2(&[], 8192, 2, &KEY);
+    assert_eq!(empty.len(), TBP_HEADER_V2 + 8);
+    assert_eq!(read_all(&empty, &KEY).unwrap(), Vec::<u8>::new());
+}
+
+#[test]
+fn tbp_v2_refuses_truncated_trailing_and_bad_headers() {
+    let data = blocks(9);
+    let enc = tbp_v2(&data, 8192, 2, &KEY);
+    assert!(read_all(&enc[..enc.len() - 8], &KEY).is_err(), "no end marker");
+    assert!(read_all(&enc[..enc.len() - 100], &KEY).is_err(), "cut inside a frame");
+    let mut more = enc.clone();
+    more.push(0);
+    assert!(read_all(&more, &KEY).is_err(), "data after the end marker");
+    let mut flip = enc.clone();
+    flip[TBP_HEADER_V2 + 20] ^= 0x40;
+    // brotli has no checksum: a flipped bit fails or at least never yields the data
+    assert!(read_all(&flip, &KEY).map(|d| d != data).unwrap_or(true), "corrupt frame");
+    let mut chunk = enc.clone();
+    chunk[17..21].copy_from_slice(&12288u32.to_le_bytes());
+    assert!(tbp_new_data_reader(&chunk[..], &KEY).is_err(), "chunk size not a power of two");
+    let mut v3 = enc;
+    v3[4] = 3;
+    assert!(tbp_new_data_reader(&v3[..], &KEY).is_err());
+}
+
+#[test]
+fn tbp_v2_frames_cross_transfer_list_commands() {
+    // img2sdat cuts `new` commands at data ranges; 4-block frames do not line up with them
+    let t = tempfile::tempdir().unwrap();
+    let img = t.path().join("p.img");
+    let want = sample_image(&img);
+    let comp = std::sync::Arc::new(Compressor::new(3).unwrap());
+    let mut w = TbpV2Writer::new(Vec::new(), &KEY, [3u8; 12], 16384, comp).unwrap();
+    let list = img2sdat(&img, &mut w).unwrap();
+    let enc = w.finish().unwrap();
+    let dat = read_all(&enc, &KEY).unwrap();
+    assert_eq!(dat.len(), 1411 * BS);
+    assert_ne!(dat.len() % 16384, 0, "the last frame is partial");
+    assert_eq!(apply(&list, &dat, 3000), want);
+}
+
+#[test]
+fn tbp_v1_files_still_decode() {
+    let data = blocks(5);
+    let mut br = Vec::new();
+    {
+        let mut w = brotli::CompressorWriter::new(&mut br, 4096, 6, 22);
+        std::io::Write::write_all(&mut w, &data).unwrap();
+    }
+    let mut enc = Vec::new();
+    {
+        let mut w = TbpWriter::new(&mut enc, &KEY, [5u8; 12]).unwrap();
+        std::io::Write::write_all(&mut w, &br).unwrap();
+    }
+    assert_eq!(read_all(&enc, &KEY).unwrap(), data);
+}
+
 #[test]
 fn tbp_reader_refuses_bad_magic_and_version() {
     let mut enc = Vec::new();
@@ -351,7 +454,10 @@ fn release_dynamic_zip_package() {
     assert_eq!(std::fs::read(tpl).unwrap(), updater_template());
     // the encrypted brotli stream holds the data blocks of system.img
     let enc = zip_read(&z, "system.tbp");
-    let dat = unbrotli(TbpReader::new(&enc[..], &KEY).unwrap()).unwrap();
+    assert_eq!(&enc[..5], b"TBP1\x02", "new files are version 2");
+    assert_eq!(u32::from_le_bytes(enc[17..21].try_into().unwrap()) as usize, TBP_CHUNK);
+    let mut dat = Vec::new();
+    tbp_new_data_reader(&enc[..], &KEY).unwrap().read_to_end(&mut dat).unwrap();
     let list = String::from_utf8(zip_read(&z, "system.transfer.list")).unwrap();
     assert_eq!(apply(&list, &dat, 6), std::fs::read(&imgs["system"]).unwrap());
     // the host verifier rebuilds every partition from the zip
@@ -367,6 +473,10 @@ fn release_dynamic_zip_package() {
     assert!(ops.find("add product ").unwrap() < ops.find("add system ").unwrap(), "super order");
     assert!(ops.contains(&format!("resize system {}", 6 * BS)));
     assert!(ops.contains("remove_all_groups\n") && ops.contains("add system tgzx_dynamic_partitions\n"), "auto: {ops}");
+    // compressed new data is stored, the rest deflated
+    let mut a = zip::ZipArchive::new(std::fs::File::open(&z).unwrap()).unwrap();
+    assert_eq!(a.by_name("system.tbp").unwrap().compression(), zip::CompressionMethod::Stored);
+    assert_eq!(a.by_name("system.transfer.list").unwrap().compression(), zip::CompressionMethod::Deflated);
     let us = String::from_utf8(zip_read(&z, "META-INF/com/google/android/updater-script")).unwrap();
     assert!(us.contains("package_extract_file(\"boot.img\", block_by_name(\"boot\"));"));
     assert!(!us.contains("ro.boot.slot_suffix"), "{us}");
