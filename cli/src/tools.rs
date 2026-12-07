@@ -2,6 +2,11 @@
 //! java). `check` shows what is there; `fetch` downloads the pinned versions from
 //! `cli/tools.json` into the user cache dir, laid out like the tools dir recipes expect
 //! (`$toolsDirectory/apkeditor/APKEditor.jar`, ...).
+//!
+//! Tools are looked up per tool: first in the dirs given with `--tools` (in order), then in
+//! the cache dir. `make` gives recipe scripts one `$toolsDirectory`: a merged view below its
+//! work dir with one symlink per tool entry (`apkeditor/`, `smali/`, `AIK-Linux/`, ...),
+//! each pointing into the first dir that has that tool.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -23,9 +28,10 @@ const STAMP: &str = ".tgzx-tools.json";
 pub enum ToolsCommand {
     /// Show each tool: found or missing, version, and what needs it
     Check {
-        /// Tools dir to check (default: the cache dir `tgzx tools fetch` writes to)
-        #[arg(long)]
-        tools: Option<PathBuf>,
+        /// Extra tools dir, searched before the cache dir `tgzx tools fetch` writes to
+        /// (repeatable, or a `:`-separated list)
+        #[arg(long, value_name = "DIR")]
+        tools: Vec<PathBuf>,
         /// Resources dir whose scripts are scanned (default: $TGZX_RESOURCES, else ./resources)
         #[arg(long)]
         resources: Option<PathBuf>,
@@ -220,6 +226,127 @@ pub fn cache_dir() -> Option<PathBuf> {
 
 pub fn default_tools_dir() -> Result<PathBuf> {
     cache_dir().ok_or_else(|| anyhow!("no cache dir (HOME not set); pass --tools"))
+}
+
+/// Where tools are looked up, in order: the `--tools` dirs (each may be a `:`-separated
+/// list), then the cache dir. Extra dirs must exist; the cache dir may not exist yet.
+pub fn search_dirs(extra: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for arg in extra {
+        for d in std::env::split_paths(arg.as_os_str()) {
+            if d.as_os_str().is_empty() {
+                continue;
+            }
+            if !d.is_dir() {
+                bail!("--tools {}: not a directory", d.display());
+            }
+            let d = std::fs::canonicalize(&d).unwrap_or(d);
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+    }
+    match cache_dir() {
+        Some(c) => {
+            if !dirs.contains(&c) {
+                dirs.push(c);
+            }
+        }
+        None if dirs.is_empty() => bail!("no cache dir (HOME not set); pass --tools"),
+        None => {}
+    }
+    Ok(dirs)
+}
+
+/// The first of `dirs` that has every file of `t` (file tools only).
+pub fn locate(t: &Tool, dirs: &[PathBuf]) -> Option<PathBuf> {
+    if t.files.is_empty() {
+        return None;
+    }
+    dirs.iter()
+        .find(|d| t.files.iter().all(|f| d.join(f).is_file()))
+        .cloned()
+}
+
+/// Top-level entries of the tools dir a tool owns (`apkeditor`, `AIK-Linux`, ...).
+fn tool_entries(t: &Tool) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    let all = t
+        .files
+        .iter()
+        .chain(&t.executable)
+        .chain(t.downloads.iter().map(|d| &d.dest));
+    for p in all {
+        if let Some(Component::Normal(c)) = Path::new(p).components().next() {
+            let c = c.to_string_lossy().into_owned();
+            if !v.contains(&c) {
+                v.push(c);
+            }
+        }
+    }
+    v
+}
+
+#[cfg(unix)]
+fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(src, dst)
+}
+
+#[cfg(windows)]
+fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::os::windows::fs::symlink_dir(src, dst)
+    } else {
+        std::os::windows::fs::symlink_file(src, dst)
+    }
+}
+
+/// Builds the tools dir recipe scripts get: `into` (recreated) holds one symlink per tool
+/// entry, pointing into the first of `dirs` that has the whole tool. Other top-level entries
+/// of the dirs (things the manifest does not know) are linked too, first dir wins, so a
+/// script can still use extra files from a `--tools` dir. Returns entry name -> target.
+pub fn merge_view(m: &Manifest, dirs: &[PathBuf], into: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    if std::fs::symlink_metadata(into).is_ok() {
+        std::fs::remove_dir_all(into).with_context(|| into.display().to_string())?;
+    }
+    std::fs::create_dir_all(into).with_context(|| into.display().to_string())?;
+    let mut linked: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut add = |name: String, src: PathBuf| -> Result<()> {
+        if linked.contains_key(&name) {
+            return Ok(());
+        }
+        let dst = into.join(&name);
+        symlink(&src, &dst)
+            .with_context(|| format!("link {} -> {}", dst.display(), src.display()))?;
+        linked.insert(name, src);
+        Ok(())
+    };
+    for t in m.tools.iter().filter(|t| !t.files.is_empty()) {
+        let Some(d) = locate(t, dirs) else {
+            continue;
+        };
+        for e in tool_entries(t) {
+            let src = d.join(&e);
+            if src.exists() {
+                add(e, src)?;
+            }
+        }
+    }
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(d) else {
+            continue;
+        };
+        let mut names: Vec<String> = rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        names.sort();
+        for n in names {
+            add(n.clone(), d.join(&n))?;
+        }
+    }
+    Ok(linked)
 }
 
 pub fn default_resources(p: Option<PathBuf>) -> PathBuf {
@@ -506,6 +633,40 @@ pub fn status(t: &Tool, tools_dir: &Path, java: Option<&Path>) -> Status {
     }
 }
 
+/// `status` with the per-tool lookup: a file tool is taken from the first dir that has it.
+pub fn status_in(t: &Tool, dirs: &[PathBuf], java: Option<&Path>) -> Status {
+    if t.detect.is_some() {
+        return status(t, Path::new(""), java);
+    }
+    match locate(t, dirs) {
+        Some(d) => status(t, &d, java),
+        None => Status {
+            found: false,
+            path: None,
+            version: None,
+            problem: None,
+        },
+    }
+}
+
+/// What to do about a missing file tool when a build needs it: fetch it, or point `--tools`
+/// at a dir that has it.
+pub fn missing_hint(t: &Tool) -> String {
+    let dir_hint = format!(
+        "or pass `--tools <dir that contains {}>`",
+        t.files.first().map(String::as_str).unwrap_or("it")
+    );
+    if t.downloads.iter().any(|d| d.manual) {
+        format!(
+            "{} has no automatic download: {}; {dir_hint}",
+            t.title,
+            fetch_hint(t)
+        )
+    } else {
+        format!("{}, {dir_hint}", fetch_hint(t))
+    }
+}
+
 pub fn fetch_hint(t: &Tool) -> String {
     match t.downloads.iter().find(|d| d.manual) {
         Some(d) => format!(
@@ -522,9 +683,9 @@ pub fn fetch_hint(t: &Tool) -> String {
 
 // ---------------------------------------------------------------- make's early check
 
-/// Fails with what to run when a tool the build's scripts refer to is missing from
-/// `tools_dir` (or Java is missing/too old while a jar is needed).
-pub fn ensure_for_build(resources: &Path, rom: &str, device: &str, tools_dir: &Path) -> Result<()> {
+/// Fails with what to run when a tool the build's scripts refer to is in none of `dirs`
+/// (or Java is missing/too old while a jar is needed).
+pub fn ensure_for_build(resources: &Path, rom: &str, device: &str, dirs: &[PathBuf]) -> Result<()> {
     let m = Manifest::builtin();
     let scripts = build_scripts(resources, rom, device);
     let used = tools_used(&m, &scripts);
@@ -534,7 +695,7 @@ pub fn ensure_for_build(resources: &Path, rom: &str, device: &str, tools_dir: &P
     for (name, by) in &used {
         let t = m.find(name).expect("tool from manifest");
         need_java |= t.java;
-        if status(t, tools_dir, None).found {
+        if locate(t, dirs).is_some() {
             continue;
         }
         let rel = |p: &PathBuf| p.strip_prefix(resources).unwrap_or(p).display().to_string();
@@ -548,15 +709,14 @@ pub fn ensure_for_build(resources: &Path, rom: &str, device: &str, tools_dir: &P
             t.files.join(", "),
             rel(&by[0])
         ));
-        if t.downloads.iter().any(|d| d.manual) {
-            problems.push(format!("    {}", fetch_hint(t)));
-        } else {
+        problems.push(format!("    {}", missing_hint(t)));
+        if !t.downloads.iter().any(|d| d.manual) {
             fetch.push(name.clone());
         }
     }
     if need_java {
         if let Some(j) = m.find("java") {
-            let s = status(j, tools_dir, None);
+            let s = status_in(j, dirs, None);
             if !s.found || s.problem.is_some() {
                 let why = s.problem.unwrap_or_else(|| "not found on PATH".into());
                 problems.push(format!(
@@ -570,8 +730,11 @@ pub fn ensure_for_build(resources: &Path, rom: &str, device: &str, tools_dir: &P
         return Ok(());
     }
     let mut msg = format!(
-        "tools needed by this build are missing (tools dir: {}):\n{}",
-        tools_dir.display(),
+        "tools needed by this build are missing (looked in: {}):\n{}",
+        dirs.iter()
+            .map(|d| d.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
         problems.join("\n")
     );
     if !fetch.is_empty() {
@@ -833,16 +996,14 @@ pub fn run(c: ToolsCommand, json_out: bool) -> Result<()> {
 }
 
 fn check(
-    tools: Option<PathBuf>,
+    tools: Vec<PathBuf>,
     resources: Option<PathBuf>,
     manifest: Option<PathBuf>,
     json_out: bool,
 ) -> Result<()> {
     let m = Manifest::load(manifest.as_deref())?;
-    let dir = match tools {
-        Some(t) => t,
-        None => default_tools_dir()?,
-    };
+    let dirs = search_dirs(&tools)?;
+    let cache = cache_dir();
     let res = default_resources(resources);
     let scanned = res.is_dir();
     let used = if scanned {
@@ -856,7 +1017,7 @@ fn check(
         .and_then(|d| find_on_path(&d.programs));
     let mut rows = Vec::new();
     for t in &m.tools {
-        let s = status(t, &dir, java.as_deref());
+        let s = status_in(t, &dirs, java.as_deref());
         let scripts = used.get(&t.name).cloned().unwrap_or_default();
         let units: BTreeSet<String> = scripts.iter().map(|p| recipe_unit(&res, p)).collect();
         rows.push((t, s, scripts, units));
@@ -871,7 +1032,8 @@ fn check(
                     "managed": t.detect.is_none(),
                     "found": s.found,
                     "ok": s.found && s.problem.is_none(),
-                    "path": s.path.as_ref().map(|p| if t.detect.is_some() { p.clone() } else { dir.join(&t.files[0]) }),
+                    "path": s.path.as_ref().map(|p| if t.detect.is_some() { p.clone() } else { p.join(&t.files[0]) }),
+                    "found_in": s.path.as_ref().filter(|_| t.detect.is_none()),
                     "version": s.version,
                     "pinned_version": t.version,
                     "problem": s.problem,
@@ -885,12 +1047,21 @@ fn check(
         println!(
             "{}",
             serde_json::to_string_pretty(
-                &json!({ "tools_dir": dir, "resources": scanned.then_some(&res), "tools": v })
+                &json!({
+                    "tools_dir": cache,
+                    "tools_dirs": dirs,
+                    "resources": scanned.then_some(&res),
+                    "tools": v
+                })
             )?
         );
         return Ok(());
     }
-    println!("tools dir: {}", dir.display());
+    println!("tools dirs (searched in this order):");
+    for d in &dirs {
+        let what = if Some(d) == cache.as_ref() { "cache, filled by `tgzx tools fetch`" } else { "--tools" };
+        println!("  {} ({what})", d.display());
+    }
     if scanned {
         println!("recipes:   {}", res.display());
     } else {
@@ -920,7 +1091,7 @@ fn check(
             _ => String::new(),
         };
         println!("{:<10} {:<8} {ver}{pinned}", t.name, state);
-        if let (Some(p), true) = (&s.path, t.detect.is_some()) {
+        if let Some(p) = &s.path {
             println!("           at {}", p.display());
         }
         println!("           needed by: {}", t.needed_by);
@@ -941,7 +1112,8 @@ fn check(
             println!("           problem: {p}");
         }
         if !s.found || s.problem.is_some() {
-            println!("           fix: {}", fetch_hint(t));
+            let fix = if t.detect.is_none() && !s.found { missing_hint(t) } else { fetch_hint(t) };
+            println!("           fix: {fix}");
         }
     }
     Ok(())
@@ -1108,6 +1280,92 @@ mod tests {
         assert_eq!(java_major("21.0.9"), Some(21));
         assert_eq!(java_major("1.8.0_392"), Some(8));
         assert_eq!(java_major("17"), Some(17));
+    }
+
+    fn put(dir: &Path, files: &[&str]) {
+        for f in files {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, f.as_bytes()).unwrap();
+        }
+    }
+
+    const AIK: [&str; 3] = [
+        "AIK-Linux/unpackimg.sh",
+        "AIK-Linux/repackimg.sh",
+        "AIK-Linux/cleanup.sh",
+    ];
+
+    #[test]
+    fn extra_dir_wins_over_cache() {
+        let t = tempfile::tempdir().unwrap();
+        let (extra, cache) = (t.path().join("extra"), t.path().join("cache"));
+        put(&extra, &["apkeditor/APKEditor.jar"]);
+        put(&cache, &["apkeditor/APKEditor.jar"]);
+        let m = Manifest::builtin();
+        let ed = m.find("apkeditor").unwrap();
+        let dirs = vec![extra.clone(), cache.clone()];
+        assert_eq!(locate(ed, &dirs), Some(extra.clone()));
+        assert_eq!(status_in(ed, &dirs, None).path, Some(extra));
+    }
+
+    #[test]
+    fn falls_back_to_cache() {
+        let t = tempfile::tempdir().unwrap();
+        let (extra, cache) = (t.path().join("extra"), t.path().join("cache"));
+        // only half of smali in the extra dir: the whole tool must come from one dir
+        put(&extra, &["smali/smali.jar"]);
+        put(&cache, &["smali/smali.jar", "smali/baksmali.jar", "apkeditor/APKEditor.jar"]);
+        let m = Manifest::builtin();
+        let dirs = vec![extra, cache.clone()];
+        assert_eq!(locate(m.find("smali").unwrap(), &dirs), Some(cache.clone()));
+        assert_eq!(locate(m.find("apkeditor").unwrap(), &dirs), Some(cache));
+        assert_eq!(locate(m.find("apktool").unwrap(), &dirs), None);
+        assert!(!status_in(m.find("apktool").unwrap(), &dirs, None).found);
+    }
+
+    #[test]
+    fn merged_view_takes_each_tool_from_its_own_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let (extra, cache) = (t.path().join("extra"), t.path().join("cache"));
+        put(&extra, &AIK);
+        put(&extra, &["smali/smali.jar", "my-tool/run.sh"]);
+        put(&cache, &["apkeditor/APKEditor.jar", "smali/smali.jar", "smali/baksmali.jar"]);
+        put(&cache, &AIK);
+        std::fs::write(cache.join(STAMP), "{}").unwrap();
+        let m = Manifest::builtin();
+        let into = t.path().join("work/tools/rom_dev_debug");
+        let dirs = vec![extra.clone(), cache.clone()];
+        for _ in 0..2 {
+            // the second run replaces the view made by the first
+            let linked = merge_view(&m, &dirs, &into).unwrap();
+            let link = |n: &str| std::fs::read_link(into.join(n)).unwrap();
+            assert_eq!(link("AIK-Linux"), extra.join("AIK-Linux"));
+            assert_eq!(link("apkeditor"), cache.join("apkeditor"));
+            assert_eq!(link("smali"), cache.join("smali"));
+            assert_eq!(link("my-tool"), extra.join("my-tool"));
+            assert!(!into.join("apktool").exists());
+            assert!(std::fs::symlink_metadata(into.join(STAMP)).is_err());
+            assert_eq!(linked.len(), 4, "{linked:?}");
+            assert!(into.join("smali/baksmali.jar").is_file());
+            assert!(into.join("AIK-Linux/unpackimg.sh").is_file());
+        }
+        // the view only holds links: the tool dirs are untouched
+        assert!(extra.join("AIK-Linux/unpackimg.sh").is_file());
+        assert!(cache.join("apkeditor/APKEditor.jar").is_file());
+    }
+
+    #[test]
+    fn missing_tool_hints() {
+        let m = Manifest::builtin();
+        assert_eq!(
+            missing_hint(m.find("apkeditor").unwrap()),
+            "run `tgzx tools fetch apkeditor`, or pass `--tools <dir that contains apkeditor/APKEditor.jar>`"
+        );
+        let aik = missing_hint(m.find("aik").unwrap());
+        assert!(aik.starts_with("Android Image Kitchen (Linux) has no automatic download: "), "{aik}");
+        assert!(aik.contains("tgzx tools fetch aik --file <path to AIK-Linux-v3.8-ALL.tar.gz>"), "{aik}");
+        assert!(aik.ends_with("or pass `--tools <dir that contains AIK-Linux/unpackimg.sh>`"), "{aik}");
     }
 
     #[test]

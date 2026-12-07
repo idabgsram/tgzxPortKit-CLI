@@ -122,7 +122,28 @@ from the AIK thread on XDA, then run:
 tgzx tools fetch aik --file ~/Downloads/AIK-Linux-v3.8-ALL.tar.gz
 ```
 
-`tgzx` checks the file and unpacks it into the cache folder.
+`tgzx` checks the file and unpacks it into the cache folder. AIK has no automatic
+download, so if you already have an unpacked `AIK-Linux` folder, you can also simply use
+it with `--tools` (see below).
+
+### Use tools you already have (`--tools`)
+
+If you keep some tools in a folder of your own, add that folder with `--tools <dir>`. It
+works with `tgzx make` and with `tgzx tools check`. The folder must use the same layout
+as the cache folder, for example:
+
+```
+my-tools/
+  AIK-Linux/unpackimg.sh
+  apkeditor/APKEditor.jar
+```
+
+`tgzx` looks for each tool on its own: first in your `--tools` folders, in the order you
+gave them, and then in the cache folder. So you can take AIK from your own folder and
+everything else from the cache. You can give `--tools` more than once, or give a list
+separated by `:` (`;` on Windows), like `--tools ~/my-tools:/opt/android-tools`.
+
+`tgzx tools check --tools ~/my-tools` shows which folder each tool was found in.
 
 ### 2. Your key
 
@@ -165,9 +186,10 @@ For example:
 tgzx make oneui_a16_a175f inoia75 debug
 ```
 
-Before it starts, `make` checks that the tools its recipe scripts need are there. If one
-is missing, it stops right away and prints the exact `tgzx tools fetch ...` command to
-run.
+Before it starts, `make` checks that the tools its recipe scripts need are there (in your
+`--tools` folders or the cache folder). If one is missing, it stops right away and prints
+the exact `tgzx tools fetch ...` command to run. You can also pass
+`--tools <dir that contains it>` instead.
 
 A build takes a while (often more than half an hour) and needs a lot of free disk space.
 `make` prints one line for each step, with the time so far.
@@ -197,11 +219,13 @@ Everything goes into the work folder, `./work` by default (change it with `--wor
 | `work/inputs/` | partition images taken out of the firmware files, kept for the next build |
 | `work/logs/` | logs, for example of the SELinux policy check |
 | `work/build/` | temporary workspaces; removed after a good build (keep them with `--keep-work`) |
+| `work/tools/<rom>_<device>_<build type>/` | the tools folder the recipe scripts get (see below); removed after a good build unless you use `--keep-work` |
 
 At the end `make` prints the path of each image, the super image and the zip.
 
-Other useful options: `--tools <dir>` to use a tools folder of your own instead of the
-cache folder, `--tbp-key <file>` to use another key, `--json` for output a script can read.
+Other useful options: `--tools <dir>` to add a tools folder of your own (searched before
+the cache folder), `--tbp-key <file>` to use another key, `--json` for output a script can
+read.
 
 ## The release zip
 
@@ -323,11 +347,19 @@ Recipe scripts get the tools folder as an argument and call tools by their path 
 for example `$toolsDirectory/apkeditor/APKEditor.jar`. The cache folder that
 `tgzx tools fetch` fills uses exactly these paths.
 
+During `tgzx make`, `$toolsDirectory` is a folder made for that build:
+`work/tools/<rom>_<device>_<build type>/`. It holds one link per tool (`apkeditor/`,
+`apktool/`, `smali/`, `AIK-Linux/`, ...). Each link points to the first folder that has
+that tool: your `--tools` folders first, then the cache folder. Other files and folders in
+your `--tools` folders are linked there too, so a script can use them the same way.
+
 ## When something goes wrong
 
 **"tools needed by this build are missing"**
-A recipe script uses a tool that is not in the tools folder. Run the
-`tgzx tools fetch ...` command printed at the end of the message. If it says Java is
+A recipe script uses a tool that is in none of your tools folders. Run the
+`tgzx tools fetch ...` command printed at the end of the message, or add a folder that has
+the tool with `--tools <dir>`. AIK has no automatic download: download it by hand as
+shown above, or point `--tools` at a folder that has `AIK-Linux/`. If it says Java is
 missing or too old, install Java 17 or newer. `tgzx tools check` shows the full picture.
 
 **"no tbp key. ... run `tgzx key init`"**

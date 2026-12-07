@@ -362,6 +362,140 @@ fn make_fails_early_when_a_referenced_tool_is_missing() {
         "{s}"
     );
     assert!(s.contains("common/patches/p1/patch.sh"), "{s}");
+    assert!(
+        s.contains("or pass `--tools <dir that contains apkeditor/APKEditor.jar>`"),
+        "{s}"
+    );
     assert!(!s.contains("apktool"), "commented line must not count: {s}");
     assert!(!work.exists(), "no work may start");
+}
+
+/// Resources whose patch script uses APKEditor and AIK.
+fn recipe_using_apkeditor_and_aik(res: &Path) {
+    let src = res.join("sources/rom1");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("system.sh"),
+        "java -jar $3/apkeditor/APKEditor.jar d -i a -o b\n$3/AIK-Linux/unpackimg.sh boot.img\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(res.join("base_devices/sdk36/dev1")).unwrap();
+}
+
+fn put(dir: &Path, files: &[&str]) {
+    for f in files {
+        let p = dir.join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+    }
+}
+
+const AIK: [&str; 3] = [
+    "AIK-Linux/unpackimg.sh",
+    "AIK-Linux/repackimg.sh",
+    "AIK-Linux/cleanup.sh",
+];
+
+#[test]
+fn make_missing_aik_hint_mentions_tools_dir() {
+    let t = tempfile::tempdir().unwrap();
+    let res = t.path().join("resources");
+    recipe_using_apkeditor_and_aik(&res);
+    let cache = t.path().join("cache");
+    put(&tools_dir(&cache), &["apkeditor/APKEditor.jar"]);
+    let o = tgzx(&cache)
+        .args(["make", "rom1", "dev1", "--resources"])
+        .arg(&res)
+        .arg("--work")
+        .arg(t.path().join("work"))
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let s = text(&o);
+    assert!(s.contains("aik: missing AIK-Linux/unpackimg.sh"), "{s}");
+    assert!(s.contains("has no automatic download"), "{s}");
+    assert!(s.contains("--tools <dir that contains AIK-Linux/unpackimg.sh>"), "{s}");
+    assert!(!s.contains("tgzx tools fetch apkeditor"), "apkeditor is in the cache: {s}");
+}
+
+/// AIK from a `--tools` dir, APKEditor from the cache: the early check passes and the
+/// scripts' tools dir links each tool to where it was found.
+#[test]
+fn make_merges_tools_dirs_and_cache() {
+    let t = tempfile::tempdir().unwrap();
+    let res = t.path().join("resources");
+    recipe_using_apkeditor_and_aik(&res);
+    let cache = t.path().join("cache");
+    put(&tools_dir(&cache), &["apkeditor/APKEditor.jar"]);
+    let mine = t.path().join("mine");
+    put(&mine, &AIK);
+    let empty = t.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let work = t.path().join("work");
+    let o = tgzx(&cache)
+        .args(["make", "rom1", "dev1", "debug", "--resources"])
+        .arg(&res)
+        .arg("--work")
+        .arg(&work)
+        .arg("--tools")
+        .arg(std::env::join_paths([&empty, &mine]).unwrap())
+        .output()
+        .unwrap();
+    let s = text(&o);
+    // no firmware in this recipe, so the build itself stops later; the tool check passed
+    assert!(!s.contains("tools needed by this build are missing"), "{s}");
+    let view = work.join("tools/rom1_dev1_debug");
+    let mine = std::fs::canonicalize(&mine).unwrap();
+    assert_eq!(std::fs::read_link(view.join("AIK-Linux")).unwrap(), mine.join("AIK-Linux"));
+    assert_eq!(
+        std::fs::read_link(view.join("apkeditor")).unwrap(),
+        tools_dir(&cache).join("apkeditor")
+    );
+}
+
+#[test]
+fn check_shows_where_each_tool_was_found() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    put(&tools_dir(&cache), &["apkeditor/APKEditor.jar", "smali/smali.jar", "smali/baksmali.jar"]);
+    let mine = t.path().join("mine");
+    put(&mine, &AIK);
+    put(&mine, &["smali/smali.jar", "smali/baksmali.jar"]);
+    let o = tgzx(&cache)
+        .args(["--json", "tools", "check", "--tools"])
+        .arg(&mine)
+        .arg("--resources")
+        .arg(t.path().join("none"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let mine = std::fs::canonicalize(&mine).unwrap();
+    let cache_tools = tools_dir(&cache);
+    assert_eq!(v["tools_dirs"], serde_json::json!([mine, cache_tools]));
+    let tool = |n: &str| {
+        v["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == n)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(tool("aik")["found_in"], serde_json::json!(mine));
+    assert_eq!(tool("smali")["found_in"], serde_json::json!(mine));
+    assert_eq!(tool("apkeditor")["found_in"], serde_json::json!(cache_tools));
+    assert_eq!(tool("apktool")["found"], false);
+
+    let o = tgzx(&cache)
+        .args(["tools", "check", "--tools"])
+        .arg(&mine)
+        .arg("--resources")
+        .arg(t.path().join("none"))
+        .output()
+        .unwrap();
+    let s = text(&o);
+    assert!(s.contains(&format!("  {} (--tools)", mine.display())), "{s}");
+    assert!(s.contains(&format!("at {}", mine.display())), "{s}");
+    assert!(s.contains("or pass `--tools <dir that contains apktool/apktool.jar>`"), "{s}");
 }
