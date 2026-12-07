@@ -45,7 +45,7 @@ These words come up a lot in this README.
 You need Rust (a recent stable version, from <https://rustup.rs>) and git.
 
 ```sh
-git clone <this repo> tgzxPortKit-cli
+git clone https://github.com/idabgsram/tgzxPortKit-CLI.git tgzxPortKit-cli
 cd tgzxPortKit-cli
 cargo build --release
 ```
@@ -66,9 +66,18 @@ tgzx --help
 
 Every command has its own help, for example `tgzx make --help`.
 
-You also need the **recipes**: the resources folder with your ROM and device recipes. By
-default `tgzx` looks for a folder called `resources` in the current folder. You can also
-point to it with `--resources <dir>`, or set it once:
+You also need the **recipes**: a resources folder with your ROM and device recipes. Start
+from the example resources. They have a commented sample source ROM and a sample device
+that show every script and config key:
+
+```sh
+git clone -b cli-release https://github.com/idabgsram/tgzxPortKit_Public_Resources.git resources
+tgzx sh --check resources
+```
+
+Its README explains how to make your own recipes from the samples. By default `tgzx`
+looks for a folder called `resources` in the current folder. You can also point to it
+with `--resources <dir>`, or set it once:
 
 ```sh
 export TGZX_RESOURCES=/path/to/resources
@@ -183,7 +192,7 @@ tgzx make <rom> <device> <build type>
 For example:
 
 ```sh
-tgzx make oneui_a16_a175f inoia75 debug
+tgzx make myrom myphone debug
 ```
 
 Before it starts, `make` checks that the tools its recipe scripts need are there (in your
@@ -271,7 +280,7 @@ partitions you name. It does not change the super partition's table, so each par
 must already exist on the phone and be big enough for the new image.
 
 ```sh
-tgzx ota-zip inoia75 --only vendor=work/out/oneui_a16_a175f_inoia75_out/images/vendor.img --out vendor-update.zip
+tgzx ota-zip myphone --only vendor=work/out/myrom_myphone_out/images/vendor.img --out vendor-update.zip
 ```
 
 - The first argument is the device recipe (used for the model check and the data format).
@@ -301,7 +310,7 @@ tgzx sh path/to/script.sh arg1 arg2 --ws <workspace dir> --resources <resources 
 To only check scripts for mistakes, without running them:
 
 ```sh
-tgzx sh --check resources/sources/oneui_a16_a175f
+tgzx sh --check resources/sources/myrom
 ```
 
 This reports syntax errors and commands the built-in shell does not have.

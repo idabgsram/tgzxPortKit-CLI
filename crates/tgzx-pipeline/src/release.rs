@@ -26,7 +26,7 @@ pub const TBP_VERSION: u8 = 1;
 /// Header bytes of version 1 before the encrypted brotli stream (also the part of the
 /// version 2 header before the chunk size). New files are version 2: [`crate::tbp`].
 pub const TBP_HEADER: usize = 17;
-/// Key slot of our updater (format and layout: the updater README): this magic,
+/// Key slot of our updater (the updater reads the same layout): this magic,
 /// mask A (32), mask B (32), flags (u32 LE, 1 = key present). The key is
 /// `A ^ B ^ KEY_SLOT_CONST`. The template ships with an empty slot; every zip gets a copy
 /// with the builder's key written into it.
@@ -231,7 +231,7 @@ impl<R: Read> Read for TbpReader<R> {
 
 /// Slot a zip writes. `Auto` writes names without slot suffix and lets our updater pick the
 /// running slot (A/B) or no slot (non-A/B); `A`/`B` write explicit `_a`/`_b` names, which
-/// the updater uses as they are on any slot. Rules: the updater README, "Slots".
+/// the updater uses as they are on any slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TargetSlot {
     #[default]

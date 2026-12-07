@@ -5,7 +5,7 @@
 //! `update_engine` expects. Only full operations are emitted —
 //! REPLACE_XZ when compression helps, REPLACE otherwise; ZERO for
 //! all-zero chunks. Delta op generation (SOURCE_BSDIFF / PUFFDIFF /
-//! ZUCCHINI) is out of scope for this writer; see
+//! ZUCCHINI) is out of scope for this writer.
 //!
 //! ```text
 //!   header (24 B) | manifest (proto) | metadata_sig (omitted) | data blob

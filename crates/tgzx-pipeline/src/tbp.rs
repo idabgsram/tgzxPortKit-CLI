@@ -1,5 +1,5 @@
-//! `.tbp` version 2: chunked new data, compressed in parallel (format: README of the
-//! updater source, "`.tbp` new data").
+//! `.tbp` version 2: chunked new data, compressed in parallel (the format the updater
+//! reads).
 //!
 //! Header: `TBP1`, version 2, 12-byte nonce, u32 LE chunk size. Then frames, each
 //! `u32 LE compressed length`, `u32 LE raw length`, an independent brotli stream of that

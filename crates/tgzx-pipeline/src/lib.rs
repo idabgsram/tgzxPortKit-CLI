@@ -1,4 +1,4 @@
-//! `tgzx make`: builds a ROM for a target device from recipes.
+//! `tgzx make`: builds a ROM for a target device from a source ROM recipe and a device recipe.
 
 pub mod config;
 pub mod firmware;

@@ -6,3 +6,7 @@ out/
 /resources/
 .superpowers/
 /docs/
+
+# Keys: never commit a tbp key or signing key
+*.key
+*.pem
