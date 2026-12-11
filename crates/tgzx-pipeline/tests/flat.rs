@@ -389,3 +389,27 @@ fn block_ota_ranges_past_the_new_data_and_the_ext4_tail_are_kept() {
     assert_eq!(&back[..4 * 4096], &data[..4 * 4096]);
     assert!(back[4 * 4096..].iter().all(|&b| b == 0));
 }
+
+#[test]
+fn zips_carry_no_zip64_fields_for_small_files() {
+    // recoveries of SDK 27-29 devices reject ZIP64 entries ("Invalid zip file format")
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path().join("stage");
+    write(&d.join("META-INF/com/google/android/updater-script"), "ui_print(\"x\");");
+    write(&d.join("system.new.dat.br"), "data");
+    let z = t.path().join("out.zip");
+    tgzx_pipeline::release::zip_dir(&d, &z).unwrap();
+    let b = std::fs::read(&z).unwrap();
+    let mut i = 0;
+    let mut n = 0;
+    while let Some(off) = b[i..].windows(4).position(|w| w == b"PK\x01\x02") {
+        let h = i + off;
+        let needed = u16::from_le_bytes([b[h + 6], b[h + 7]]);
+        let extra = u16::from_le_bytes([b[h + 30], b[h + 31]]);
+        assert!(needed < 45, "version needed {needed}");
+        assert_eq!(extra, 0, "extra field in a central directory entry");
+        n += 1;
+        i = h + 4;
+    }
+    assert!(n >= 2);
+}

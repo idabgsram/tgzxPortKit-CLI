@@ -905,14 +905,13 @@ pub fn is_precompressed(name: &str) -> bool {
 
 /// Zips the contents of `dir` (not `dir` itself) into `zip`, skipping `zip` when it is
 /// inside `dir`. Directories get their own entries; files are deflated, except those that
-/// are compressed already ([`is_precompressed`]), which are stored.
+/// are compressed already ([`is_precompressed`]), which are stored. ZIP64 fields are only
+/// written for files of 4 GiB and more: older recoveries (SDK 27-29) refuse ZIP64 entries.
 pub fn zip_dir(dir: &Path, zip: &Path) -> PResult<()> {
     let tmp = zip.with_extension("zip.part");
     let f = BufWriter::new(io(&tmp, File::create(&tmp))?);
     let mut w = zip::ZipWriter::new(f);
-    let opt = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .large_file(true);
+    let opt = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let stored = opt.compression_method(zip::CompressionMethod::Stored);
     let zerr = |e: zip::result::ZipError| PError::Io { path: zip.to_path_buf(), err: std::io::Error::other(e) };
     let mut stack = vec![dir.to_path_buf()];
@@ -929,7 +928,8 @@ pub fn zip_dir(dir: &Path, zip: &Path) -> PResult<()> {
                 stack.push(p);
             } else {
                 let o = if is_precompressed(&rel) { stored } else { opt };
-                w.start_file(rel, o).map_err(zerr)?;
+                let len = io(&p, std::fs::metadata(&p))?.len();
+                w.start_file(rel, o.large_file(len >= u32::MAX as u64)).map_err(zerr)?;
                 let mut r = io(&p, File::open(&p))?;
                 io(&p, std::io::copy(&mut r, &mut w))?;
             }
