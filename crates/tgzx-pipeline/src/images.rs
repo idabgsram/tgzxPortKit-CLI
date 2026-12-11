@@ -200,14 +200,31 @@ pub fn build_images(r: &Recipe, inp: &Inputs, l: &Layout, out: &Path) -> PResult
 /// `<out>/boot.img` from the target boot image (`DEVICE_BOOT_IMAGE`): the edited ramdisk
 /// (same compression), the kernel from `DEVICE_BOOT_KERNEL` (a file of the device recipe;
 /// `DEVICE_BOOT_KERNEL_DEBUG` instead for debug builds when set) when set, `DEVICE_BOOT_CMDLINE_APPEND` and, for debug builds,
-/// `DEVICE_BOOT_CMDLINE_APPEND_DEBUG` added to the cmdline. `None` without a boot image.
-pub fn build_boot(r: &Recipe, inp: &Inputs, l: &Layout, out: &Path) -> PResult<Option<PathBuf>> {
+/// `DEVICE_BOOT_CMDLINE_APPEND_DEBUG` added to the cmdline. Debug builds also get `adb_keys`
+/// as `/adb_keys` in the ramdisk. `None` without a boot image.
+pub fn build_boot(r: &Recipe, inp: &Inputs, l: &Layout, out: &Path, adb_keys: Option<&Path>) -> PResult<Option<PathBuf>> {
     let Some(src) = &inp.boot_target else { return Ok(None) };
     let mut img = BootImage::parse(&io(src, std::fs::read(src))?)?;
     let (_, comp) = read_ramdisk(img.ramdisk())?;
     let mut ws = Workspace::open(&l.build(RAMDISK))?;
     ws.reconcile()?;
-    img.set_ramdisk(write_ramdisk(&workspace_to_cpio(&ws)?, comp)?);
+    let mut entries = workspace_to_cpio(&ws)?;
+    if let Some(k) = adb_keys.filter(|_| r.is_debug()) {
+        let data = io(k, std::fs::read(k))?;
+        entries.retain(|e| e.path != "adb_keys");
+        entries.push(tgzx_fs::cpio::CpioEntry {
+            path: "adb_keys".into(),
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            rdev_major: 0,
+            rdev_minor: 0,
+            data,
+        });
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    img.set_ramdisk(write_ramdisk(&entries, comp)?);
     let pick = |key: &'static str| r.device_cfg.get(key).filter(|k| !k.is_empty()).map(|k| (key, k));
     let kernel = if r.is_debug() { pick("DEVICE_BOOT_KERNEL_DEBUG").or_else(|| pick("DEVICE_BOOT_KERNEL")) } else { pick("DEVICE_BOOT_KERNEL") };
     if let Some((key, k)) = kernel {

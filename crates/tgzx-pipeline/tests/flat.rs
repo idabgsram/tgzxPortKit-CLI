@@ -165,6 +165,7 @@ fn opts(t: &Path, res: PathBuf, build_type: &str) -> MakeOptions {
         tools: t.join("tools"),
         keep_work: false,
         tbp_key: None,
+        adb_keys: None,
     }
 }
 
@@ -432,4 +433,26 @@ fn unsparsed_inputs_are_kept_between_builds() {
     assert_eq!(inp.source["system"], un);
     assert_eq!(std::fs::metadata(&un).unwrap().modified().unwrap(), first, "not unsparsed again");
     assert_eq!(read_image_file(&un, "app/Src.apk").unwrap().unwrap(), b"src");
+}
+
+#[test]
+fn debug_boot_ramdisk_gets_the_adb_keys() {
+    let t = tempfile::tempdir().unwrap();
+    let dev = format!("{DEV_FLAT}DEVICE_BOOT_IMAGE=boot\n");
+    let res = flat_recipe(t.path(), SRC_FLAT, &dev, false);
+    let key = t.path().join("adbkey.pub");
+    std::fs::write(&key, b"QAAAAKEY user@host\n").unwrap();
+    for (bt, want) in [("debug", true), ("release", false)] {
+        let mut o = opts(t.path(), res.clone(), bt);
+        o.adb_keys = Some(key.clone());
+        let rep = make(&o, &mut |_| {}).unwrap();
+        let img = BootImage::parse(&std::fs::read(&rep.images["boot"]).unwrap()).unwrap();
+        let (rd, _) = read_ramdisk(img.ramdisk()).unwrap();
+        let k = rd.iter().find(|e| e.path == "adb_keys");
+        assert_eq!(k.is_some(), want, "{bt}");
+        if let Some(k) = k {
+            assert_eq!(k.data, b"QAAAAKEY user@host\n");
+            assert_eq!(k.mode, 0o100644);
+        }
+    }
 }

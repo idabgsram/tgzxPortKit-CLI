@@ -24,6 +24,9 @@ pub struct MakeOptions {
     pub keep_work: bool,
     /// Key file for `tbp` release new data (`TGZX_TBP_KEY`); see [`FinishOptions`].
     pub tbp_key: Option<PathBuf>,
+    /// adb public keys (`adbkey.pub` format) put in the boot ramdisk as `/adb_keys` of debug
+    /// builds, so adb is authorized from the first boot. Never stored in a recipe.
+    pub adb_keys: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -93,7 +96,7 @@ pub fn make(o: &MakeOptions, progress: &mut dyn FnMut(&str)) -> PResult<MakeRepo
         build_super(&r, &rep.images, &s)?;
         rep.super_img = Some(s);
     }
-    if let Some(boot) = build_boot(&r, &inp, &l, &out.join("images"))? {
+    if let Some(boot) = build_boot(&r, &inp, &l, &out.join("images"), o.adb_keys.as_deref())? {
         progress("built boot image");
         rep.images.insert("boot".into(), boot);
     }

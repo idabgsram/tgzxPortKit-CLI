@@ -19,6 +19,7 @@ fn opts(t: &std::path::Path, res: std::path::PathBuf) -> MakeOptions {
         tools: t.join("tools"),
         keep_work: false,
         tbp_key: None,
+        adb_keys: None,
     }
 }
 

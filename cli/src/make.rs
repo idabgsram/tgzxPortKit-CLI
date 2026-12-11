@@ -34,6 +34,10 @@ pub struct MakeArgs {
     /// create it with `tgzx key init`)
     #[arg(long)]
     tbp_key: Option<PathBuf>,
+    /// adb public key put in the boot ramdisk of debug builds, so adb is authorized from the
+    /// first boot (default: $TGZX_ADB_KEYS, else ~/.android/adbkey.pub when it exists)
+    #[arg(long)]
+    adb_keys: Option<PathBuf>,
 }
 
 pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
@@ -50,6 +54,11 @@ pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
         .join(format!("{}_{}_{build_type}", a.rom, a.device));
     crate::tools::merge_view(&crate::tools::Manifest::builtin(), &dirs, &tools)?;
     let tbp_key = a.tbp_key.or_else(tgzx_pipeline::release::default_tbp_key_path);
+    let adb_keys = a.adb_keys.or_else(|| {
+        std::env::var_os("TGZX_ADB_KEYS")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".android/adbkey.pub")).filter(|p| p.is_file()))
+    });
     let o = MakeOptions {
         resources,
         rom: a.rom,
@@ -59,6 +68,7 @@ pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
         tools: tools.clone(),
         keep_work: a.keep_work,
         tbp_key,
+        adb_keys,
     };
     let t0 = std::time::Instant::now();
     let rep = make(&o, &mut |s| eprintln!("[{:>5}s] {s}", t0.elapsed().as_secs()))?;
