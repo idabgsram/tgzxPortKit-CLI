@@ -194,6 +194,9 @@ struct Finder {
     resolved: bool,
     /// An archive holding partition images, with its member names.
     archive: Option<(PathBuf, Vec<String>)>,
+    /// A Samsung firmware zip: its other tars (`CSC_*`, `HOME_CSC_*`) are searched for
+    /// partitions the AP tar lacks (odm, ...).
+    samsung: Option<(PathBuf, Vec<String>)>,
     payload: Option<PathBuf>,
 }
 
@@ -201,7 +204,7 @@ impl Finder {
     fn new(dir: &Path, super_file: Option<&str>, suffix: &'static str, out: &Path) -> Self {
         let images = dir.join("images");
         let super_file = super_file.filter(|s| !s.is_empty()).map(|s| images.join(s));
-        Finder { images, super_file, suffix, out: out.to_path_buf(), meta: None, resolved: false, archive: None, payload: None }
+        Finder { images, super_file, suffix, out: out.to_path_buf(), meta: None, resolved: false, archive: None, samsung: None, payload: None }
     }
 
     /// Runs `make` to produce `dst` from `src` unless `dst` already came from this `src`.
@@ -254,7 +257,7 @@ impl Finder {
                 if let Some((member, local)) = inner {
                     let dst = self.cached(&self.out.join(local), &f, |d| firmware::extract_member(&f, &member, d))?;
                     if local == "ap.tar" {
-                        self.archive = None;
+                        self.samsung = self.archive.take();
                     }
                     return self.open(dst, depth + 1);
                 }
@@ -275,10 +278,18 @@ impl Finder {
         }
         self.resolve()?;
         if let Some((arc, names)) = self.archive.clone() {
-            if let Some(m) = firmware::find_member(&names, &format!("{name}.img")).or_else(|| firmware::find_member(&names, &format!("{p}.img"))) {
-                let m = m.clone();
-                let dst = self.cached(&self.out.join(format!("{name}.img")), &arc, |d| firmware::extract_member(&arc, &m, d))?;
-                return self.raw(&dst, &name).map(Some);
+            if let Some(found) = self.archive_part(&arc, &names, p, &name)? {
+                return Ok(Some(found));
+            }
+        }
+        if let Some((zip, names)) = self.samsung.clone() {
+            for tar in names.iter().filter(|n| is_csc_tar(n)) {
+                let local = tar.rsplit('/').next().unwrap_or(tar).to_string();
+                let t = self.cached(&self.out.join(&local), &zip, |d| firmware::extract_member(&zip, tar, d))?;
+                let members = firmware::members(&t)?;
+                if let Some(found) = self.archive_part(&t, &members, p, &name)? {
+                    return Ok(Some(found));
+                }
             }
         }
         if let Some(sup) = self.super_file.clone().filter(|s| s.is_file()) {
@@ -318,6 +329,23 @@ impl Finder {
         Ok(None)
     }
 
+    /// Partition `p` (`name` with the slot suffix) out of a zip or tar: a member
+    /// `<name>.img`, `<p>.img` or Samsung `<p>.img.ext4` (each also `.lz4`), else a block
+    /// OTA (`<p>.transfer.list` with its new data) rebuilt into a raw image.
+    fn archive_part(&self, arc: &Path, names: &[String], p: &str, name: &str) -> PResult<Option<PathBuf>> {
+        let want = [format!("{name}.img"), format!("{p}.img"), format!("{p}.img.ext4")];
+        if let Some(m) = want.iter().find_map(|w| firmware::find_member(names, w)) {
+            let m = m.clone();
+            let dst = self.cached(&self.out.join(format!("{name}.img")), arc, |d| firmware::extract_member(arc, &m, d))?;
+            return self.raw(&dst, name).map(Some);
+        }
+        if names.iter().any(|n| n == &format!("{p}.transfer.list")) {
+            let dst = self.cached(&self.out.join(format!("{name}.img")), arc, |d| crate::release::rebuild_from_ota(arc, p, None, d))?;
+            return Ok(Some(dst));
+        }
+        Ok(None)
+    }
+
     /// The image itself when raw; an unsparsed copy under `out` when sparse.
     fn raw(&self, f: &Path, name: &str) -> PResult<PathBuf> {
         if !is_sparse(f)? {
@@ -328,6 +356,12 @@ impl Finder {
         tgzx_fs::sparse::unsparse(f, &out)?;
         Ok(out)
     }
+}
+
+/// `CSC_*.tar(.md5)` / `HOME_CSC_*.tar(.md5)` of a Samsung firmware zip.
+fn is_csc_tar(n: &str) -> bool {
+    let b = n.rsplit('/').next().unwrap_or(n);
+    (b.starts_with("CSC_") || b.starts_with("HOME_CSC_")) && (b.ends_with(".tar") || b.ends_with(".tar.md5"))
 }
 
 /// Path, size and mtime of a super image: what an extraction from it is keyed by.

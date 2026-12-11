@@ -26,34 +26,60 @@ pub fn vendor_sdk(l: &Layout) -> Option<u32> {
     parse_config(&t).get("ro.vendor.build.version.sdk")?.parse().ok()
 }
 
+/// Platform policy version the vendor was built against (`28.0`, ...): the vendor's
+/// `plat_sepolicy_vers.txt`, else `ro.vendor.build.version.sdk`.0.
+pub fn vendor_policy_version(l: &Layout) -> Option<String> {
+    let t = Layout::tree(&l.build("vendor")).join("etc/selinux/plat_sepolicy_vers.txt");
+    if let Some(v) = std::fs::read_to_string(t).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+        return Some(v);
+    }
+    vendor_sdk(l).map(|n| format!("{n}.0"))
+}
+
 /// Compiles the platform, vendor and partition policies together like the old engine
 /// (`secilc -m -M true -G -N -c 30`). The files are copied to `logs/selinux/`. Without
-/// `secilc` the check is skipped and a warning returned.
+/// `secilc` the check is skipped and a warning returned. The platform policy is read from
+/// `system/etc/selinux` (system-as-root image) or `etc/selinux` (legacy system image);
+/// a partition's own policy is `<p>_sepolicy.cil`, or `nonplat_sepolicy.cil` for an 8.x
+/// vendor.
 pub fn selinux_check(inp: &Inputs, l: &Layout, logs: &Path, secilc: Option<&Path>) -> PResult<Option<String>> {
-    let vsdk = vendor_sdk(l).unwrap_or(0);
+    let ver = vendor_policy_version(l).unwrap_or_else(|| "0.0".into());
     let sys = Layout::tree(&l.build("system"));
-    let mut files = vec![
-        sys.join("system/etc/selinux/plat_sepolicy.cil"),
-        Layout::tree(&l.build("vendor")).join("etc/selinux/plat_pub_versioned.cil"),
-    ];
-    let m = sys.join(format!("system/etc/selinux/mapping/{vsdk}.0.cil"));
+    let sys_se = if sys.join("system/etc/selinux/plat_sepolicy.cil").is_file() || !sys.join("etc/selinux/plat_sepolicy.cil").is_file() {
+        sys.join("system/etc/selinux")
+    } else {
+        sys.join("etc/selinux")
+    };
+    let mut files = vec![sys_se.join("plat_sepolicy.cil"), Layout::tree(&l.build("vendor")).join("etc/selinux/plat_pub_versioned.cil")];
+    let m = sys_se.join(format!("mapping/{ver}.cil"));
     if m.is_file() {
         files.push(m);
     }
+    let own = |p: &str, t: &Path| -> Option<PathBuf> {
+        let f = t.join(format!("etc/selinux/{p}_sepolicy.cil"));
+        if f.is_file() {
+            return Some(f);
+        }
+        let legacy = t.join("etc/selinux/nonplat_sepolicy.cil");
+        (p == "vendor" && legacy.is_file()).then_some(legacy)
+    };
     for p in ordered(&inp.copy) {
         let t = Layout::tree(&l.build(&p));
-        for f in [t.join(format!("etc/selinux/{p}_sepolicy.cil")), t.join(format!("etc/selinux/mapping/{vsdk}.0.cil"))] {
-            if f.is_file() {
-                files.push(f);
-            }
+        if let Some(f) = own(&p, &t) {
+            files.push(f);
         }
-    }
-    for p in ordered(&inp.use_) {
-        let f = Layout::tree(&l.build(&p)).join(format!("etc/selinux/{p}_sepolicy.cil"));
+        let f = t.join(format!("etc/selinux/mapping/{ver}.cil"));
         if f.is_file() {
             files.push(f);
         }
     }
+    for p in ordered(&inp.use_) {
+        if let Some(f) = own(&p, &Layout::tree(&l.build(&p))) {
+            files.push(f);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    files.retain(|f| seen.insert(f.clone()));
     let dir = logs.join("selinux");
     io(&dir, std::fs::create_dir_all(&dir))?;
     for (i, f) in files.iter().enumerate() {
@@ -110,13 +136,26 @@ pub fn ext4_size(r: &Recipe, p: &str, content: u64) -> u64 {
     size.div_ceil(4096) * 4096
 }
 
+/// `DEVICE_PARTITION_<P>_SIZE`: the fixed size of a flat (non-super) partition, if set.
+pub fn fixed_size(r: &Recipe, p: &str) -> PResult<Option<u64>> {
+    let key = format!("DEVICE_PARTITION_{}_SIZE", p.to_uppercase());
+    match r.device_cfg.get(&key) {
+        None => Ok(None),
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) if n > 0 && n % 4096 == 0 => Ok(Some(n)),
+            _ => Err(PError::Config(format!("{key}={v}: expected a size in bytes, a multiple of 4096"))),
+        },
+    }
+}
+
 /// Whether this build writes EROFS (dlkm partitions are always ext4).
 pub fn use_erofs(r: &Recipe, p: &str) -> bool {
     let key = if r.is_debug() { "DEVICE_IMAGE_OUTPUT_FILESYSTEM" } else { "DEVICE_IMAGE_RELEASE_OUTPUT_FILESYSTEM" };
     !p.contains("dlkm") && r.device_cfg.get(key).is_some_and(|v| v.eq_ignore_ascii_case("erofs"))
 }
 
-/// Builds `<out>/<p>.img` for every copy, use and create partition.
+/// Builds `<out>/<p>.img` for every copy, use and create partition. A partition with
+/// `DEVICE_PARTITION_<P>_SIZE` gets exactly that size and fails when its files do not fit.
 pub fn build_images(r: &Recipe, inp: &Inputs, l: &Layout, out: &Path) -> PResult<BTreeMap<String, PathBuf>> {
     io(out, std::fs::create_dir_all(out))?;
     let mut all: Vec<String> = inp.copy.iter().chain(&inp.use_).chain(&inp.create).cloned().collect();
@@ -125,20 +164,39 @@ pub fn build_images(r: &Recipe, inp: &Inputs, l: &Layout, out: &Path) -> PResult
     for p in ordered(&all) {
         let img = out.join(format!("{p}.img"));
         let mut ws = Workspace::open(&l.build(&p))?;
+        let fixed = fixed_size(r, &p)?;
         if use_erofs(r, &p) {
             build_erofs(&mut ws, &img, true)?;
             // LP partition sizes are 512-byte sectors; pad to a whole block.
             let len = io(&img, std::fs::metadata(&img))?.len();
             let f = io(&img, std::fs::OpenOptions::new().write(true).open(&img))?;
-            io(&img, f.set_len(len.div_ceil(4096) * 4096))?;
+            let len = len.div_ceil(4096) * 4096;
+            if let Some(max) = fixed {
+                if len > max {
+                    return Err(too_big(&p, len, max));
+                }
+            }
+            io(&img, f.set_len(fixed.unwrap_or(len)))?;
         } else {
             ws.reconcile()?;
-            let size = ext4_size(r, &p, content_size(ws.tree())?);
-            build_ext4(&mut ws, &img, Some(size))?;
+            let content = content_size(ws.tree())?;
+            let size = match fixed {
+                Some(max) if content > max => return Err(too_big(&p, content, max)),
+                Some(max) => max,
+                None => ext4_size(r, &p, content),
+            };
+            build_ext4(&mut ws, &img, Some(size)).map_err(|e| match fixed {
+                Some(max) => PError::Config(format!("{p}: does not fit DEVICE_PARTITION_{}_SIZE {max}: {e}", p.to_uppercase())),
+                None => e.into(),
+            })?;
         }
         imgs.insert(p, img);
     }
     Ok(imgs)
+}
+
+fn too_big(p: &str, need: u64, max: u64) -> PError {
+    PError::Config(format!("{p}: needs {need} bytes, more than DEVICE_PARTITION_{}_SIZE {max}", p.to_uppercase()))
 }
 
 /// Builds the sparse super image the old engine builds; refuses when the images do not fit.

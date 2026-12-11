@@ -1,0 +1,293 @@
+//! Treble devices with flat (non-dynamic) partitions: block OTA and Samsung firmware
+//! inputs, fixed partition sizes, the flat zip and the legacy SELinux layout.
+
+mod common;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use common::*;
+use tgzx_pipeline::images::selinux_check;
+use tgzx_pipeline::make::{make, MakeOptions};
+use tgzx_pipeline::recipe::read_image_file;
+use tgzx_pipeline::release::{flat_updater_script, rebuild_from_ota, write_block_ota, FlatScript, NewData};
+use tgzx_pipeline::stage::Layout;
+use tgzx_pipeline::{Inputs, PError};
+
+const PART_SIZE: u64 = 32 << 20;
+
+fn tar_entry(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut h = [0u8; 512];
+    h[..name.len()].copy_from_slice(name.as_bytes());
+    h[100..108].copy_from_slice(b"0000644\0");
+    h[108..116].copy_from_slice(b"0000000\0");
+    h[116..124].copy_from_slice(b"0000000\0");
+    h[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+    h[136..148].copy_from_slice(b"00000000000\0");
+    h[156] = b'0';
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    h[148..156].copy_from_slice(b"        ");
+    let sum: u32 = h.iter().map(|&b| b as u32).sum();
+    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    let mut v = h.to_vec();
+    v.extend_from_slice(data);
+    v.resize(v.len().div_ceil(512) * 512, 0);
+    v
+}
+
+fn tar_md5(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut v = Vec::new();
+    for (n, d) in files {
+        v.extend(tar_entry(n, d));
+    }
+    v.extend([0u8; 1024]);
+    v.extend(b"0123456789abcdef0123456789abcdef  X.tar\n");
+    v
+}
+
+fn lz4(data: &[u8]) -> Vec<u8> {
+    let mut e = lz4_flex::frame::FrameEncoder::new(Vec::new());
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
+}
+
+fn zip_of(path: &Path, files: &[(&str, Vec<u8>)]) {
+    let mut w = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    for (n, d) in files {
+        w.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(d).unwrap();
+    }
+    w.finish().unwrap();
+}
+
+/// `(name, bytes)` entries of a block OTA for `img` (`<name>.transfer.list` and
+/// `<name>.new.dat.br`), like a MIUI full ROM zip.
+fn block_ota(img: &Path, name: &str, scratch: &Path) -> Vec<(String, Vec<u8>)> {
+    std::fs::create_dir_all(scratch).unwrap();
+    write_block_ota(img, scratch, name, &NewData::Br).unwrap();
+    ["transfer.list", "new.dat.br", "patch.dat"]
+        .iter()
+        .map(|e| {
+            let n = format!("{name}.{e}");
+            let d = std::fs::read(scratch.join(&n)).unwrap();
+            (n, d)
+        })
+        .collect()
+}
+
+pub const SRC_FLAT: &str = "SOURCE_MAKE_FILE=system,odm\nSOURCE_COPY_IMAGE=system\nSOURCE_IMAGE_FILE=fw.zip\nSOURCE_AB_SLOT=false\nSOURCE_SYSTEM_AS_ROOT=false\n";
+pub const DEV_FLAT: &str = "DEVICE_MAKE_FILE=system,vendor\nDEVICE_USE_IMAGE=vendor\nDEVICE_AB_SLOT=false\nDEVICE_SUPER_IMAGE=false\nDEVICE_SYSTEM_AS_ROOT=false\nDEVICE_IMAGE_FILE=miui.zip\nDEVICE_PARTITION_SYSTEM_SIZE=33554432\nDEVICE_PARTITION_VENDOR_SIZE=33554432\nDEVICE_IMAGE_OUTPUT_FILESYSTEM=ext4\nDEVICE_IMAGE_RELEASE_OUTPUT_FILESYSTEM=ext4\nDEVICE_BUILD_OUTPUT=flat_zip\nDEVICE_ASSERT_DEVICE=whyred\nDEVICE_RELEASE_NEW_DATA_FORMAT=br\nDEVICE_GLOBAL_SCRIPTS=false\n";
+
+/// resources/ with a Samsung-style source (`fw.zip`: AP tar with `system.img.ext4.lz4`, CSC
+/// tar with `odm.img.ext4.lz4`) and a MIUI-style sdk28 target (`miui.zip`: block OTA of
+/// system and vendor). `sar_source` puts the source system under `system/`.
+fn flat_recipe(root: &Path, src_cfg: &str, dev_cfg: &str, sar_source: bool) -> PathBuf {
+    let res = root.join("resources");
+    let fx = root.join("fx");
+    std::fs::create_dir_all(&fx).unwrap();
+    let prop = "ro.build.version.sdk=28\nro.build.version.release=9\n";
+    let sys = fx.join("sys.img");
+    if sar_source {
+        ext4(&sys, &[("init", b"init"), ("system/build.prop", prop.as_bytes()), ("system/app/Src.apk", b"src")]);
+    } else {
+        ext4(&sys, &[("build.prop", prop.as_bytes()), ("app/Src.apk", b"src")]);
+    }
+    let odm = fx.join("odm.img");
+    ext4(&odm, &[("etc/omc.conf", b"omc")]);
+    let src_dir = res.join("sources/rom");
+    write(&src_dir.join("config"), src_cfg);
+    std::fs::create_dir_all(src_dir.join("images")).unwrap();
+    let ap = tar_md5(&[("system.img.ext4.lz4", lz4(&std::fs::read(&sys).unwrap()))]);
+    let csc = tar_md5(&[("odm.img.ext4.lz4", lz4(&std::fs::read(&odm).unwrap()))]);
+    zip_of(
+        &src_dir.join("images/fw.zip"),
+        &[("AP_TEST_meta_OS9.tar.md5", ap), ("BL_TEST.tar.md5", tar_md5(&[])), ("CSC_OMC_TEST.tar.md5", csc)],
+    );
+
+    let tsys = fx.join("tsys.img");
+    ext4(&tsys, &[("build.prop", b"ro.build.version.sdk=28\n"), ("bin/install-recovery.sh", b"x")]);
+    let tven = fx.join("tven.img");
+    ext4(&tven, &[("build.prop", b"ro.vendor.build.fingerprint=xiaomi/whyred\n"), ("etc/selinux/plat_sepolicy_vers.txt", b"28.0\n")]);
+    let dev_dir = res.join("base_devices/sdk28/dev");
+    write(&dev_dir.join("config"), dev_cfg);
+    std::fs::create_dir_all(dev_dir.join("images")).unwrap();
+    let mut entries = block_ota(&tsys, "system", &fx.join("ota"));
+    entries.extend(block_ota(&tven, "vendor", &fx.join("ota")));
+    entries.push(("boot.img".into(), b"ANDROID!".to_vec()));
+    let refs: Vec<(&str, Vec<u8>)> = entries.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+    zip_of(&dev_dir.join("images/miui.zip"), &refs);
+
+    let tpl = res.join("common/global/release/dynamic_zip/META-INF/com/google/android/update-binary");
+    write(&tpl, "ELF");
+    // must not run: DEVICE_GLOBAL_SCRIPTS=false
+    write(&res.join("common/global/system.sh"), "echo global > \"$1/global.txt\"\n");
+    res
+}
+
+fn opts(t: &Path, res: PathBuf, build_type: &str) -> MakeOptions {
+    MakeOptions {
+        resources: res,
+        rom: "rom".into(),
+        device: "dev".into(),
+        build_type: build_type.into(),
+        work: t.join("work"),
+        tools: t.join("tools"),
+        keep_work: false,
+        tbp_key: None,
+    }
+}
+
+fn zip_text(zip: &Path, name: &str) -> String {
+    let mut a = zip::ZipArchive::new(std::fs::File::open(zip).unwrap()).unwrap();
+    let mut s = String::new();
+    a.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+    s
+}
+
+#[test]
+fn flat_debug_build_from_samsung_and_block_ota_inputs() {
+    let t = tempfile::tempdir().unwrap();
+    let res = flat_recipe(t.path(), SRC_FLAT, DEV_FLAT, false);
+    write(&res.join("sources/rom/system.sh"), "echo ported > \"$1/ported.txt\"\n");
+    let rep = make(&opts(t.path(), res, "debug"), &mut |_| {}).unwrap();
+    assert_eq!(rep.sdk, 28);
+    assert!(rep.super_img.is_none(), "flat targets have no super");
+    assert_eq!(rep.images.keys().cloned().collect::<Vec<_>>(), ["system", "vendor"]);
+    for img in rep.images.values() {
+        assert_eq!(std::fs::metadata(img).unwrap().len(), PART_SIZE, "fixed partition size");
+    }
+    let sys = &rep.images["system"];
+    assert_eq!(read_image_file(sys, "app/Src.apk").unwrap().unwrap(), b"src");
+    assert_eq!(read_image_file(sys, "ported.txt").unwrap().unwrap(), b"ported\n");
+    assert!(read_image_file(sys, "global.txt").unwrap().is_none(), "global scripts skipped");
+    assert_eq!(read_image_file(&rep.images["vendor"], "etc/selinux/plat_sepolicy_vers.txt").unwrap().unwrap(), b"28.0\n");
+
+    assert_eq!(rep.packages.len(), 1, "debug builds get the flat zip too");
+    let z = &rep.packages[0];
+    assert!(z.to_string_lossy().ends_with("_dev_debug_flat.zip"), "{}", z.display());
+    let us = zip_text(z, "META-INF/com/google/android/updater-script");
+    assert!(us.contains("getprop(\"ro.product.device\") == \"whyred\""), "{us}");
+    assert!(us.contains("block_image_update(\"/dev/block/bootdevice/by-name/system\", package_extract_file(\"system.transfer.list\"), \"system.new.dat.br\""), "{us}");
+    assert!(us.contains("ifelse(is_mounted(\"/vendor\"), unmount(\"/vendor\"));"), "{us}");
+    assert!(!us.contains("update_dynamic_partitions"), "{us}");
+    for (p, img) in &rep.images {
+        let back = t.path().join(format!("{p}.back"));
+        rebuild_from_ota(z, p, None, &back).unwrap();
+        assert_eq!(std::fs::read(&back).unwrap(), std::fs::read(img).unwrap(), "{p} round trip");
+    }
+}
+
+#[test]
+fn samsung_csc_tar_provides_odm() {
+    let t = tempfile::tempdir().unwrap();
+    let res = flat_recipe(t.path(), SRC_FLAT, DEV_FLAT, false);
+    let (_, inp) = tgzx_pipeline::load(&res, "rom", "dev", "debug", &t.path().join("in")).unwrap();
+    let odm = &inp.source["odm"];
+    assert_eq!(read_image_file(odm, "etc/omc.conf").unwrap().unwrap(), b"omc");
+    assert!(inp.target.contains_key("system") && inp.target.contains_key("vendor"));
+}
+
+#[test]
+fn system_as_root_source_on_a_legacy_target_takes_its_system_dir() {
+    let t = tempfile::tempdir().unwrap();
+    let src = SRC_FLAT.replace("SOURCE_SYSTEM_AS_ROOT=false", "SOURCE_SYSTEM_AS_ROOT=true");
+    let res = flat_recipe(t.path(), &src, DEV_FLAT, true);
+    let rep = make(&opts(t.path(), res, "debug"), &mut |_| {}).unwrap();
+    let sys = &rep.images["system"];
+    assert_eq!(read_image_file(sys, "app/Src.apk").unwrap().unwrap(), b"src");
+    assert!(read_image_file(sys, "init").unwrap().is_none(), "root dir of the source left out");
+}
+
+#[test]
+fn partition_over_its_fixed_size_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let dev = DEV_FLAT.replace("DEVICE_PARTITION_SYSTEM_SIZE=33554432", "DEVICE_PARTITION_SYSTEM_SIZE=4096");
+    let res = flat_recipe(t.path(), SRC_FLAT, &dev, false);
+    let e = make(&opts(t.path(), res, "debug"), &mut |_| {}).unwrap_err();
+    assert!(matches!(&e, PError::Config(m) if m.contains("DEVICE_PARTITION_SYSTEM_SIZE")), "{e}");
+}
+
+#[test]
+fn bad_fixed_size_and_bad_partition_map_are_refused_early() {
+    let t = tempfile::tempdir().unwrap();
+    let dev = DEV_FLAT.replace("DEVICE_PARTITION_SYSTEM_SIZE=33554432", "DEVICE_PARTITION_SYSTEM_SIZE=1000");
+    let res = flat_recipe(t.path(), SRC_FLAT, &dev, false);
+    let e = make(&opts(t.path(), res, "debug"), &mut |_| {}).unwrap_err();
+    assert!(matches!(&e, PError::Config(m) if m.contains("multiple of 4096")), "{e}");
+
+    let t = tempfile::tempdir().unwrap();
+    let dev = format!("{DEV_FLAT}DEVICE_FLAT_PARTITION_MAP=system\n");
+    let res = flat_recipe(t.path(), SRC_FLAT, &dev, false);
+    let e = make(&opts(t.path(), res, "debug"), &mut |_| {}).unwrap_err();
+    assert!(matches!(&e, PError::Config(m) if m.contains("DEVICE_FLAT_PARTITION_MAP")), "{e}");
+}
+
+#[test]
+fn partition_map_sends_images_to_other_partitions() {
+    let t = tempfile::tempdir().unwrap();
+    let dev = format!("{DEV_FLAT}DEVICE_FLAT_PARTITION_MAP=system:system2,vendor:vendor2\nDEVICE_BLOCK_DIR=/dev/block/by-name\n");
+    let res = flat_recipe(t.path(), SRC_FLAT, &dev, false);
+    let rep = make(&opts(t.path(), res, "release"), &mut |_| {}).unwrap();
+    let us = zip_text(&rep.packages[0], "META-INF/com/google/android/updater-script");
+    assert!(us.contains("block_image_update(\"/dev/block/by-name/system2\", package_extract_file(\"system.transfer.list\")"), "{us}");
+    assert!(us.contains("\"/dev/block/by-name/vendor2\""), "{us}");
+    assert!(!us.contains("by-name/system\""), "{us}");
+}
+
+#[test]
+fn flat_script_writes_raw_files_after_the_partitions() {
+    let f = FlatScript {
+        devices: vec!["whyred".into()],
+        models: vec![],
+        rom: "r".into(),
+        device: "whyred".into(),
+        date: "01/01/2026".into(),
+        block_dir: "/dev/block/bootdevice/by-name".into(),
+        parts: vec![("system".into(), "system".into())],
+        new_data_suffix: "new.dat.br".into(),
+        raw: vec![("boot.img".into(), "boot".into())],
+    };
+    let s = flat_updater_script(&f);
+    let bi = s.find("block_image_update").unwrap();
+    let raw = s.find("package_extract_file(\"boot.img\", \"/dev/block/bootdevice/by-name/boot\");").unwrap();
+    assert!(bi < raw, "{s}");
+    assert!(!s.contains("ro.product.model"), "no model check without models: {s}");
+}
+
+/// A fake `secilc` that records its arguments.
+fn fake_secilc(dir: &Path) -> PathBuf {
+    let p = dir.join("secilc");
+    write(&p, &format!("#!/bin/sh\necho \"$@\" > {}/args.txt\n", dir.display()));
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+#[test]
+fn selinux_check_reads_the_legacy_layout() {
+    let t = tempfile::tempdir().unwrap();
+    let l = Layout::new(&t.path().join("build"));
+    let sys = Layout::tree(&l.build("system"));
+    let ven = Layout::tree(&l.build("vendor"));
+    for f in ["etc/selinux/plat_sepolicy.cil", "etc/selinux/mapping/27.0.cil"] {
+        write(&sys.join(f), "x");
+    }
+    write(&ven.join("etc/selinux/plat_pub_versioned.cil"), "x");
+    write(&ven.join("etc/selinux/nonplat_sepolicy.cil"), "x");
+    write(&ven.join("etc/selinux/plat_sepolicy_vers.txt"), "27.0\n");
+    let inp = Inputs { copy: vec!["system".into()], use_: vec!["vendor".into()], ..Default::default() };
+    let tools = t.path().join("tools");
+    let secilc = fake_secilc(&tools);
+    let w = selinux_check(&inp, &l, &t.path().join("logs"), Some(&secilc)).unwrap();
+    assert!(w.is_none(), "{w:?}");
+    let args = std::fs::read_to_string(tools.join("args.txt")).unwrap();
+    let files: Vec<&str> = args.split_whitespace().take_while(|a| !a.starts_with('-')).collect();
+    let want = [
+        sys.join("etc/selinux/plat_sepolicy.cil"),
+        ven.join("etc/selinux/plat_pub_versioned.cil"),
+        sys.join("etc/selinux/mapping/27.0.cil"),
+        ven.join("etc/selinux/nonplat_sepolicy.cil"),
+    ];
+    let want: Vec<String> = want.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    assert_eq!(files, want.iter().map(String::as_str).collect::<Vec<_>>());
+}

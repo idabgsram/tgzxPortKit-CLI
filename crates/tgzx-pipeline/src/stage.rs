@@ -8,6 +8,9 @@ use tgzx_workspace::{copy_into, extract_image, Kind, Workspace};
 use crate::config::is_true;
 use crate::{io, Inputs, PError, PResult, Recipe};
 
+/// Workspace name of the boot ramdisk (`ramdisk_src`, `ramdisk_target`, `ramdisk_build`).
+pub const RAMDISK: &str = "ramdisk";
+
 /// Where the workspaces of one build live.
 #[derive(Debug, Clone)]
 pub struct Layout {
@@ -116,6 +119,11 @@ pub fn prepare(r: &Recipe, inp: &Inputs, l: &Layout) -> PResult<Vec<String>> {
     for p in &inp.copy {
         if p == "system" && target_sar {
             merge_system(r, inp, l, &mut warn)?;
+        } else if p == "system" && is_true(&r.source_cfg, "SOURCE_SYSTEM_AS_ROOT") {
+            // system-as-root source on a legacy target: the image is the source's /system
+            fresh(&l.build(p))?;
+            let mut b = Workspace::create(&l.build(p))?;
+            copy_into(&mut b, "", &Workspace::open(&l.src(p))?, "system")?;
         } else {
             clone(&l.src(p), &l.build(p))?;
         }

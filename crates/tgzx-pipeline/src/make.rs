@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::config::is_true;
 use crate::images::{build_images, build_super, find_secilc, selinux_check};
-use crate::release::{finish, new_data_format, stamp, target_slot, today, wants_super, FinishOptions};
+use crate::release::{finish, flat_partition_map, new_data_format, output_packages, stamp, target_slot, today, wants_super, FinishOptions};
 use crate::scripts::run_all;
 use crate::stage::{prepare, Layout};
 use crate::{io, load, PResult};
@@ -57,6 +57,11 @@ pub fn make(o: &MakeOptions, progress: &mut dyn FnMut(&str)) -> PResult<MakeRepo
         // a dynamic zip comes last: refuse a missing tbp key or a bad slot before hours of work
         new_data_format(&r, o.tbp_key.as_deref())?;
         target_slot(&r)?;
+    }
+    if output_packages(&r).contains("flat_zip") {
+        // the flat zip is written for every build type: same early checks
+        new_data_format(&r, o.tbp_key.as_deref())?;
+        flat_partition_map(&r)?;
     }
     if build.exists() {
         io(&build, std::fs::remove_dir_all(&build))?;

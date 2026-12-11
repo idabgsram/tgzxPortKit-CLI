@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use tgzx_sh::{run_script, RunOptions};
 
-use crate::stage::Layout;
+use crate::stage::{Layout, RAMDISK};
 use crate::{Inputs, PError, PResult, Recipe};
 
 /// One script that ran, with its warnings.
@@ -101,6 +101,8 @@ fn s(v: &str) -> Arg {
 /// Runs every recipe script of the build:
 /// copy partitions: global, sdk, source, source.<device>, target;
 /// use partitions: global, sdk, source, target;
+/// the boot ramdisk (when the target has one): global, sdk, source, source.<device>, target;
+/// global scripts are skipped with `DEVICE_GLOBAL_SCRIPTS=false`;
 /// then source scripts of `SOURCE_MAKE_FILE` partitions that have not run yet.
 /// A script error stops everything.
 pub fn run_all(r: &Recipe, inp: &Inputs, l: &Layout, tools: &Path, scratch: &Path) -> PResult<Vec<ScriptRun>> {
@@ -125,6 +127,8 @@ pub fn run_all(r: &Recipe, inp: &Inputs, l: &Layout, tools: &Path, scratch: &Pat
 
     let res = &r.resources;
     let global = res.join("common/global");
+    // common/global targets current SDKs; older targets opt out with DEVICE_GLOBAL_SCRIPTS=false
+    let run_global = !r.device_cfg.get("DEVICE_GLOBAL_SCRIPTS").is_some_and(|v| v.eq_ignore_ascii_case("false"));
     let sdkdir = res.join(format!("common/sdk{}", r.sdk));
     let srcdir = &r.source_dir;
     let devdir = &r.device_dir;
@@ -138,8 +142,9 @@ pub fn run_all(r: &Recipe, inp: &Inputs, l: &Layout, tools: &Path, scratch: &Pat
     let mut done: BTreeSet<String> = BTreeSet::new();
     let part = |x: &mut Runner, p: &str, with_device: bool, done: &mut BTreeSet<String>| -> PResult<()> {
         let b = tree(l.build(p));
+        let g = if run_global { global.join(format!("{p}.sh")) } else { PathBuf::new() };
         x.run(
-            global.join(format!("{p}.sh")),
+            g,
             vec![a(&b), a(&global), s(bt), a(tools), s(&sar), s(&builder), s(&machine), s(&r.rom), s(dev), s(&feat)],
         )?;
         x.run(sdkdir.join(format!("{p}.sh")), vec![a(&b), a(&sdkdir), s(bt), a(tools), s(&sar), s(&feat)])?;
@@ -163,6 +168,10 @@ pub fn run_all(r: &Recipe, inp: &Inputs, l: &Layout, tools: &Path, scratch: &Pat
     }
     for p in ordered(&inp.use_) {
         part(&mut x, &p, false, &mut done)?;
+    }
+    // boot ramdisk (non system-as-root targets): runs like a copied partition
+    if l.build(RAMDISK).join("meta.db").is_file() {
+        part(&mut x, RAMDISK, true, &mut done)?;
     }
     for p in &inp.make {
         let b = if l.build(p).join("meta.db").is_file() { tree(l.build(p)) } else { tree(l.src(p)) };

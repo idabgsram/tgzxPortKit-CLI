@@ -572,6 +572,30 @@ pub fn op_list(parts: &[OtaPart], super_size: u64, slot: TargetSlot) -> String {
     v.join("\n")
 }
 
+/// The banner every updater script starts with, up to the model check.
+fn banner() -> Vec<String> {
+    [
+        "ui_print(\"================================\");",
+        "ui_print(\"\");",
+        "ui_print(\"  _________________  _  __\");",
+        "ui_print(\" /_  __/ ____/__  / | |/ /\");",
+        "ui_print(\"  / / / / __   / /  |   / \");",
+        "ui_print(\" / / / /_/ /  / /__/   |  \");",
+        "ui_print(\"/_/ /_____/  /____/_/|_|  \");",
+        "ui_print(\"                          \");",
+        "ui_print(\"\");",
+        "ui_print(\"================================\");",
+        "ui_print(\"WARNING: THIS ROM IS FREE\");",
+        "ui_print(\"NOT FOR SALE\");",
+        "ui_print(\"ASK REFUND IF YOU BUY THIS\");",
+        "ui_print(\"================================\");",
+        "ui_print(\"Checking Device Model...\");",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
 /// The old engine's updater script: banner, model check, dynamic partition update, one
 /// block_image_update per partition, then `extras` (`(file, partition)`) written raw to the
 /// partition's by-name device (`block_by_name()`).
@@ -596,26 +620,7 @@ pub fn updater_script(
         conds.join(" || "),
         models.join(",")
     );
-    let mut v: Vec<String> = [
-        "ui_print(\"================================\");",
-        "ui_print(\"\");",
-        "ui_print(\"  _________________  _  __\");",
-        "ui_print(\" /_  __/ ____/__  / | |/ /\");",
-        "ui_print(\"  / / / / __   / /  |   / \");",
-        "ui_print(\" / / / /_/ /  / /__/   |  \");",
-        "ui_print(\"/_/ /_____/  /____/_/|_|  \");",
-        "ui_print(\"                          \");",
-        "ui_print(\"\");",
-        "ui_print(\"================================\");",
-        "ui_print(\"WARNING: THIS ROM IS FREE\");",
-        "ui_print(\"NOT FOR SALE\");",
-        "ui_print(\"ASK REFUND IF YOU BUY THIS\");",
-        "ui_print(\"================================\");",
-        "ui_print(\"Checking Device Model...\");",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+    let mut v = banner();
     v.push(assert_line);
     if slot != TargetSlot::Auto {
         let sfx = slot.suffix();
@@ -651,6 +656,100 @@ pub fn updater_script(
         let target = if has_slot_suffix(part) { part.clone() } else { slot.name(part) };
         v.push(format!("ui_print(\"Patching {target} image unconditionally...\");"));
         v.push(format!("package_extract_file(\"{file}\", block_by_name(\"{target}\"));"));
+    }
+    v.push("ui_print(\"================================\");".into());
+    v.push("ui_print(\"Flash done! Enjooy\");".into());
+    v.push("set_progress(1.000000);".into());
+    v.push("ui_print(\"Take a time to visit t.me/tgzxupdates later :D\");".into());
+    v.join("\n")
+}
+
+/// Default directory of a flat device's by-name block links (recoveries of SDK 27-29
+/// devices often lack `/dev/block/by-name`).
+pub const FLAT_BLOCK_DIR: &str = "/dev/block/bootdevice/by-name";
+
+/// What a `flat_zip` writes and where.
+#[derive(Debug, Clone, Default)]
+pub struct FlatScript {
+    /// `ro.product.device` / `ro.build.product` values the zip accepts (empty: no check).
+    pub devices: Vec<String>,
+    /// `ro.product.model` values the zip accepts (empty: no check).
+    pub models: Vec<String>,
+    pub rom: String,
+    pub device: String,
+    pub date: String,
+    /// By-name directory of the block devices.
+    pub block_dir: String,
+    /// `(image name, target partition)`: block OTA data `<image>.transfer.list` etc.
+    pub parts: Vec<(String, String)>,
+    pub new_data_suffix: String,
+    /// `(file, target partition)` written raw (boot.img and recipe extras).
+    pub raw: Vec<(String, String)>,
+}
+
+/// `DEVICE_FLAT_PARTITION_MAP` (`system:system2,boot:boot2`): the partition each image
+/// goes to; images not listed go to the partition of their own name.
+pub fn flat_partition_map(r: &Recipe) -> PResult<BTreeMap<String, String>> {
+    let mut m = BTreeMap::new();
+    for item in list(&r.device_cfg, "DEVICE_FLAT_PARTITION_MAP") {
+        let (from, to) = item
+            .split_once(':')
+            .map(|(a, b)| (a.trim(), b.trim()))
+            .filter(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('/'))
+            .ok_or_else(|| PError::Config(format!("DEVICE_FLAT_PARTITION_MAP: bad item {item:?}, expected image:partition")))?;
+        m.insert(from.to_string(), to.to_string());
+    }
+    Ok(m)
+}
+
+/// Updater script of a `flat_zip`: banner, device/model checks, every target unmounted,
+/// one block_image_update per partition image on `<block_dir>/<target>`, then the raw
+/// files. No dynamic partition metadata is touched.
+pub fn flat_updater_script(f: &FlatScript) -> String {
+    let mut v = banner();
+    let q = |x: &str| x.replace('\\', "\\\\").replace('"', "\\\"");
+    if !f.devices.is_empty() {
+        let conds: Vec<String> = f
+            .devices
+            .iter()
+            .map(|d| format!("getprop(\"ro.product.device\") == \"{0}\" || getprop(\"ro.build.product\") == \"{0}\"", q(d)))
+            .collect();
+        v.push(format!(
+            "({}) || abort(\"E3004: This package is for \\\"{}\\\" devices; this is a \\\"\" + getprop(\"ro.product.device\") + \"\\\".\");",
+            conds.join(" || "),
+            q(&f.devices.join(","))
+        ));
+    }
+    if !f.models.is_empty() {
+        let conds: Vec<String> = f.models.iter().map(|m| format!("getprop(\"ro.product.model\") == \"{}\"", q(m))).collect();
+        v.push(format!(
+            "({}) || abort(\"E3004: This package is for \\\"{}\\\" model; this is a \\\"\" + getprop(\"ro.product.model\") + \"\\\".\");",
+            conds.join(" || "),
+            q(&f.models.join(","))
+        ));
+    }
+    v.push(format!("ui_print(\"Flashing {} for {}\");", q(&f.rom), q(&f.device)));
+    v.push("ui_print(\"This Port made using Guzram's tgzxPortKit tool\");".into());
+    v.push(format!("ui_print(\"Build {}\");", q(&f.date)));
+    v.push("ui_print(\"================================\");".into());
+    for (_, target) in &f.parts {
+        v.push(format!("ifelse(is_mounted(\"/{target}\"), unmount(\"/{target}\"));"));
+    }
+    for (img, target) in &f.parts {
+        v.push("".into());
+        v.push(format!("# Patch partition {target}"));
+        v.push(format!("ui_print(\"Patching {target} image unconditionally...\");"));
+        v.push("show_progress(0.100000, 0);".into());
+        v.push(format!(
+            "block_image_update(\"{}/{target}\", package_extract_file(\"{img}.transfer.list\"), \"{img}.{}\", \"{img}.patch.dat\") ||",
+            f.block_dir, f.new_data_suffix
+        ));
+        v.push(format!("  abort(\"E1001: Failed to update {target} image.\");"));
+    }
+    v.extend(["".into(), "# Additional Files".into(), "".into()]);
+    for (file, target) in &f.raw {
+        v.push(format!("ui_print(\"Patching {target} image unconditionally...\");"));
+        v.push(format!("package_extract_file(\"{file}\", \"{}/{target}\");", f.block_dir));
     }
     v.push("ui_print(\"================================\");".into());
     v.push("ui_print(\"Flash done! Enjooy\");".into());
@@ -812,12 +911,17 @@ pub fn zip_dir(dir: &Path, zip: &Path) -> PResult<()> {
 /// `release/dynamic_zip/{images,config}` of a recipe dir: copies the images into `stage`
 /// and returns `(file, partition)` pairs from the config.
 fn dynamic_zip_extras(dir: &Path, stage: &Path) -> PResult<Vec<(String, String)>> {
-    let images = dir.join("release/dynamic_zip/images");
+    zip_extras(dir, "dynamic_zip", stage)
+}
+
+/// `release/<package>/{images,config}` of a recipe dir (see [`dynamic_zip_extras`]).
+fn zip_extras(dir: &Path, package: &str, stage: &Path) -> PResult<Vec<(String, String)>> {
+    let images = dir.join("release").join(package).join("images");
     if !images.is_dir() {
         return Ok(vec![]);
     }
     copy_contents(&images, stage)?;
-    let cfg = read_config(&dir.join("release/dynamic_zip/config"))?;
+    let cfg = read_config(&dir.join("release").join(package).join("config"))?;
     Ok(cfg.into_iter().collect())
 }
 
@@ -873,18 +977,8 @@ fn dynamic_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &F
     io(&stage, std::fs::create_dir_all(&stage))?;
     let jobs: Vec<(String, PathBuf)> = names.iter().map(|p| (p.clone(), images[p].clone())).collect();
     write_block_otas(&jobs, &stage, &fmt)?;
-    let template = r.resources.join("common/global/release/dynamic_zip");
-    if !template.is_dir() {
-        return Err(PError::Config(format!("{}: release template missing", template.display())));
-    }
-    copy_contents(&template, &stage)?;
-    if let NewData::Tbp { key } = &fmt {
-        // only the zip's copy gets the key; the template stays clean
-        let ub = stage.join("META-INF/com/google/android/update-binary");
-        let mut bin = io(&ub, std::fs::read(&ub))?;
-        inject_tbp_key(&mut bin, key).map_err(|e| PError::Config(format!("{}: {e}", template.display())))?;
-        io(&ub, std::fs::write(&ub, bin))?;
-    }
+    // only the zip's copy gets the key; the template stays clean
+    updater_template(r, &stage, &fmt)?;
     let mut extras = dynamic_zip_extras(&r.device_dir, &stage)?;
     // the source recipe keeps its extras for this device in release/<device>/dynamic_zip
     extras.extend(dynamic_zip_extras(&r.source_dir.join("release").join(&r.device), &stage)?);
@@ -910,6 +1004,76 @@ fn dynamic_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &F
     Ok((zip, desc))
 }
 
+fn csv(r: &Recipe, key: &str) -> Vec<String> {
+    list(&r.device_cfg, key)
+}
+
+/// Copies the updater template into `stage`, with the tbp key in the zip's copy.
+fn updater_template(r: &Recipe, stage: &Path, fmt: &NewData) -> PResult<()> {
+    let template = r.resources.join("common/global/release/dynamic_zip");
+    if !template.is_dir() {
+        return Err(PError::Config(format!("{}: release template missing", template.display())));
+    }
+    copy_contents(&template, stage)?;
+    if let NewData::Tbp { key } = fmt {
+        let ub = stage.join("META-INF/com/google/android/update-binary");
+        let mut bin = io(&ub, std::fs::read(&ub))?;
+        inject_tbp_key(&mut bin, key).map_err(|e| PError::Config(format!("{}: {e}", template.display())))?;
+        io(&ub, std::fs::write(&ub, bin))?;
+    }
+    Ok(())
+}
+
+/// Block OTA zip for a device with flat (non-dynamic) partitions: every partition image
+/// as block OTA data, `boot.img` (when built) written raw, extras from
+/// `release/flat_zip`. Targets follow `DEVICE_FLAT_PARTITION_MAP`.
+fn flat_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &FinishOptions) -> PResult<(PathBuf, String)> {
+    let fmt = new_data_format(r, o.tbp_key.as_deref())?;
+    let map = flat_partition_map(r)?;
+    let target = |p: &str| map.get(p).cloned().unwrap_or_else(|| p.to_string());
+    let stage = out.join("flat");
+    if stage.exists() {
+        io(&stage, std::fs::remove_dir_all(&stage))?;
+    }
+    io(&stage, std::fs::create_dir_all(&stage))?;
+    let names: Vec<String> = ordered(&images.keys().filter(|p| p.as_str() != "boot").cloned().collect::<Vec<_>>());
+    let jobs: Vec<(String, PathBuf)> = names.iter().map(|p| (p.clone(), images[p].clone())).collect();
+    write_block_otas(&jobs, &stage, &fmt)?;
+    updater_template(r, &stage, &fmt)?;
+    let mut raw = Vec::new();
+    if let Some(boot) = images.get("boot") {
+        io(boot, std::fs::copy(boot, stage.join("boot.img")))?;
+        raw.push(("boot.img".to_string(), target("boot")));
+    }
+    raw.extend(zip_extras(&r.device_dir, "flat_zip", &stage)?);
+    raw.extend(zip_extras(&r.source_dir.join("release").join(&r.device), "flat_zip", &stage)?);
+    let f = FlatScript {
+        devices: csv(r, "DEVICE_ASSERT_DEVICE"),
+        models: csv(r, "DEVICE_ASSERT_MODEL"),
+        rom: r.rom.clone(),
+        device: r.device.clone(),
+        date: o.date.clone(),
+        block_dir: r.device_cfg.get("DEVICE_BLOCK_DIR").cloned().unwrap_or_else(|| FLAT_BLOCK_DIR.into()),
+        parts: names.iter().map(|p| (p.clone(), target(p))).collect(),
+        new_data_suffix: fmt.file_name("").trim_start_matches('.').to_string(),
+        raw,
+    };
+    if f.devices.is_empty() && f.models.is_empty() {
+        return Err(PError::Config("flat_zip needs DEVICE_ASSERT_DEVICE or DEVICE_ASSERT_MODEL".into()));
+    }
+    let us = stage.join("META-INF/com/google/android/updater-script");
+    io(&us, std::fs::create_dir_all(us.parent().unwrap()))?;
+    io(&us, std::fs::write(&us, flat_updater_script(&f)))?;
+    let zip = out.join(format!("{}_flat.zip", o.project));
+    zip_dir(&stage, &zip)?;
+    io(&stage, std::fs::remove_dir_all(&stage))?;
+    let desc = match &fmt {
+        NewData::Br => "br".to_string(),
+        NewData::Tbp { key } => format!("tbp (key {})", key_fingerprint(key)),
+    };
+    Ok((zip, desc))
+}
+
 fn super_zip(r: &Recipe, out: &Path, o: &FinishOptions) -> PResult<PathBuf> {
     let extra = r.device_dir.join("release/super_zip");
     if extra.is_dir() {
@@ -923,7 +1087,7 @@ fn super_zip(r: &Recipe, out: &Path, o: &FinishOptions) -> PResult<PathBuf> {
 /// Everything the old engine did after building the images: post-build scripts
 /// (source `post-build.<device>.sh`, then device `post-build.sh`), then for release
 /// builds the `super_zip` or else `dynamic_zip` package, for `debug_public` the
-/// `super_zip`. `images` are the raw partition images of `out` (by partition name).
+/// `super_zip`; `flat_zip` for every build type. `images` are the raw partition images of `out` (by partition name).
 pub fn finish(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &FinishOptions) -> PResult<FinishReport> {
     let mut rep = FinishReport::default();
     let runs = run_post_build(r, out, &o.tools)?;
@@ -933,6 +1097,12 @@ pub fn finish(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &Fi
     }
     let pk = output_packages(r);
     let bt = r.build_type.to_lowercase();
+    if pk.contains("flat_zip") {
+        // flat devices: the zip is how every build type gets onto the device
+        let (zip, desc) = flat_zip(r, images, out, o)?;
+        rep.packages.push(zip);
+        rep.new_data = Some(desc);
+    }
     if bt.starts_with("release") {
         if pk.contains("super_zip") {
             rep.packages.push(super_zip(r, out, o)?);
