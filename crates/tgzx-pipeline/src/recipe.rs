@@ -63,6 +63,11 @@ pub struct Inputs {
     pub create: Vec<String>,
     /// `SOURCE_EMBED_SYSTEM_IMAGE`: merged into the system root.
     pub embed: Vec<String>,
+    /// `DEVICE_BOOT_IMAGE`: the target's boot image (its ramdisk is edited, its kernel and
+    /// cmdline may be replaced; written as `boot.img`).
+    pub boot_target: Option<PathBuf>,
+    /// `SOURCE_BOOT_IMAGE`: the source's boot image, whose ramdisk recipes read.
+    pub boot_source: Option<PathBuf>,
     pub warnings: Vec<String>,
 }
 
@@ -105,6 +110,10 @@ pub fn load(resources: &Path, rom: &str, device: &str, build_type: &str, inputs_
             None if inp.create.contains(&p) => {}
             None => inp.warnings.push(format!("source partition {p} not found in {rom}; skipped")),
         }
+    }
+
+    if let Some(b) = source_cfg.get("SOURCE_BOOT_IMAGE").filter(|b| !b.is_empty()) {
+        inp.boot_source = Some(finder.find(b)?.ok_or_else(|| PError::Input(format!("source boot image {b} (SOURCE_BOOT_IMAGE) not found in {rom}")))?);
     }
 
     let system = inp
@@ -158,6 +167,9 @@ pub fn load(resources: &Path, rom: &str, device: &str, build_type: &str, inputs_
             }
             None => inp.warnings.push(format!("target partition {p} not found for {device}; skipped")),
         }
+    }
+    if let Some(b) = device_cfg.get("DEVICE_BOOT_IMAGE").filter(|b| !b.is_empty()) {
+        inp.boot_target = Some(tfinder.find(b)?.ok_or_else(|| PError::Input(format!("target boot image {b} (DEVICE_BOOT_IMAGE) not found for {device}")))?);
     }
     for p in &inp.use_ {
         if !inp.target.contains_key(p) {

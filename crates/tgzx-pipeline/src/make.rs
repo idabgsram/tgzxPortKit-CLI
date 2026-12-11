@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::config::is_true;
-use crate::images::{build_images, build_super, find_secilc, selinux_check};
+use crate::images::{build_boot, build_images, build_super, find_secilc, selinux_check};
 use crate::release::{finish, flat_partition_map, new_data_format, output_packages, stamp, target_slot, today, wants_super, FinishOptions};
 use crate::scripts::run_all;
 use crate::stage::{prepare, Layout};
@@ -92,6 +92,10 @@ pub fn make(o: &MakeOptions, progress: &mut dyn FnMut(&str)) -> PResult<MakeRepo
         let s = out.join("super.img");
         build_super(&r, &rep.images, &s)?;
         rep.super_img = Some(s);
+    }
+    if let Some(boot) = build_boot(&r, &inp, &l, &out.join("images"))? {
+        progress("built boot image");
+        rep.images.insert("boot".into(), boot);
     }
     progress("post-build scripts and release packages");
     let fo = FinishOptions {

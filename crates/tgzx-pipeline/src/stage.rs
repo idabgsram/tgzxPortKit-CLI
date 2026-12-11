@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use tgzx_workspace::{copy_into, extract_image, Kind, Workspace};
+use tgzx_fs::bootimg::BootImage;
+use tgzx_fs::cpio::read_ramdisk;
+use tgzx_workspace::{copy_into, extract_image, ramdisk_to_workspace, Kind, Workspace};
 
 use crate::config::is_true;
 use crate::{io, Inputs, PError, PResult, Recipe};
@@ -135,7 +137,24 @@ pub fn prepare(r: &Recipe, inp: &Inputs, l: &Layout) -> PResult<Vec<String>> {
         fresh(&l.build(p))?;
         Workspace::create(&l.build(p))?;
     }
+    if let Some(b) = &inp.boot_target {
+        ramdisk_into(b, &l.target(RAMDISK), "target:ramdisk")?;
+        clone(&l.target(RAMDISK), &l.build(RAMDISK))?;
+    }
+    if let Some(b) = &inp.boot_source {
+        ramdisk_into(b, &l.src(RAMDISK), "source:ramdisk")?;
+    }
     Ok(warn)
+}
+
+/// The ramdisk of boot image `boot` as a fresh workspace at `dir`.
+fn ramdisk_into(boot: &Path, dir: &Path, label: &str) -> PResult<()> {
+    let img = BootImage::parse(&io(boot, std::fs::read(boot))?)?;
+    let (entries, _) = read_ramdisk(img.ramdisk())?;
+    fresh(dir)?;
+    let mut ws = Workspace::create(dir)?;
+    ramdisk_to_workspace(&entries, &mut ws, label)?;
+    Ok(())
 }
 
 /// Target system root (its `/system` removed) + embedded partitions + source system.

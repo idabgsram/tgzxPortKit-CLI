@@ -4,11 +4,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use tgzx_fs::lp::{lpmake, LpGroup, LpMakeArgs, LpPartition};
-use tgzx_workspace::{build_erofs, build_ext4, Workspace};
+use tgzx_fs::bootimg::BootImage;
+use tgzx_fs::cpio::{read_ramdisk, write_ramdisk};
+use tgzx_workspace::{build_erofs, build_ext4, workspace_to_cpio, Workspace};
 
 use crate::config::{is_true, parse_config};
 use crate::scripts::ordered;
-use crate::stage::Layout;
+use crate::stage::{Layout, RAMDISK};
 use crate::{io, Inputs, PError, PResult, Recipe};
 
 /// Space the old engine adds to the super contents for metadata and alignment.
@@ -193,6 +195,39 @@ pub fn build_images(r: &Recipe, inp: &Inputs, l: &Layout, out: &Path) -> PResult
         imgs.insert(p, img);
     }
     Ok(imgs)
+}
+
+/// `<out>/boot.img` from the target boot image (`DEVICE_BOOT_IMAGE`): the edited ramdisk
+/// (same compression), the kernel from `DEVICE_BOOT_KERNEL` (a file of the device recipe)
+/// when set, `DEVICE_BOOT_CMDLINE_APPEND` and, for debug builds,
+/// `DEVICE_BOOT_CMDLINE_APPEND_DEBUG` added to the cmdline. `None` without a boot image.
+pub fn build_boot(r: &Recipe, inp: &Inputs, l: &Layout, out: &Path) -> PResult<Option<PathBuf>> {
+    let Some(src) = &inp.boot_target else { return Ok(None) };
+    let mut img = BootImage::parse(&io(src, std::fs::read(src))?)?;
+    let (_, comp) = read_ramdisk(img.ramdisk())?;
+    let mut ws = Workspace::open(&l.build(RAMDISK))?;
+    ws.reconcile()?;
+    img.set_ramdisk(write_ramdisk(&workspace_to_cpio(&ws)?, comp)?);
+    if let Some(k) = r.device_cfg.get("DEVICE_BOOT_KERNEL").filter(|k| !k.is_empty()) {
+        let kp = r.device_dir.join(k);
+        if !kp.is_file() {
+            return Err(PError::Config(format!("DEVICE_BOOT_KERNEL: {} not found", kp.display())));
+        }
+        img.set_kernel(io(&kp, std::fs::read(&kp))?);
+    }
+    let mut keys = vec!["DEVICE_BOOT_CMDLINE_APPEND"];
+    if r.is_debug() {
+        keys.push("DEVICE_BOOT_CMDLINE_APPEND_DEBUG");
+    }
+    for key in keys {
+        if let Some(v) = r.device_cfg.get(key).filter(|v| !v.is_empty()) {
+            img.append_cmdline(v).map_err(|e| PError::Config(format!("{key}: {e}")))?;
+        }
+    }
+    io(out, std::fs::create_dir_all(out))?;
+    let dst = out.join("boot.img");
+    io(&dst, std::fs::write(&dst, img.to_bytes()))?;
+    Ok(Some(dst))
 }
 
 fn too_big(p: &str, need: u64, max: u64) -> PError {

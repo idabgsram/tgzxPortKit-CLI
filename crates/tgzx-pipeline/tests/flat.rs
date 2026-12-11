@@ -12,8 +12,37 @@ use tgzx_pipeline::recipe::read_image_file;
 use tgzx_pipeline::release::{flat_updater_script, rebuild_from_ota, write_block_ota, FlatScript, NewData};
 use tgzx_pipeline::stage::Layout;
 use tgzx_pipeline::{Inputs, PError};
+use tgzx_fs::bootimg::BootImage;
+use tgzx_fs::cpio::{read_ramdisk, write_ramdisk, CpioEntry, Compression};
 
 const PART_SIZE: u64 = 32 << 20;
+
+/// gzip cpio ramdisk holding `files` (path -> content, mode 0644).
+fn ramdisk(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let entries: Vec<CpioEntry> = files
+        .iter()
+        .map(|(p, d)| CpioEntry { path: p.to_string(), mode: 0o100644, uid: 0, gid: 0, mtime: 1, rdev_major: 0, rdev_minor: 0, data: d.to_vec() })
+        .collect();
+    write_ramdisk(&entries, Compression::Gzip).unwrap()
+}
+
+/// Boot image header v0, page size 2048.
+fn boot_v0(kernel: &[u8], rd: &[u8], cmdline: &str) -> Vec<u8> {
+    let page = 2048usize;
+    let mut h = vec![0u8; page];
+    h[..8].copy_from_slice(b"ANDROID!");
+    let words = [kernel.len() as u32, 0x8000, rd.len() as u32, 0x0100_0000, 0, 0x00f0_0000, 0x100, page as u32, 0, 0];
+    for (i, w) in words.iter().enumerate() {
+        h[8 + i * 4..12 + i * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    h[64..64 + cmdline.len()].copy_from_slice(cmdline.as_bytes());
+    let mut v = h;
+    for part in [kernel, rd] {
+        v.extend_from_slice(part);
+        v.resize(v.len().div_ceil(page) * page, 0);
+    }
+    v
+}
 
 fn tar_entry(name: &str, data: &[u8]) -> Vec<u8> {
     let mut h = [0u8; 512];
@@ -97,7 +126,8 @@ fn flat_recipe(root: &Path, src_cfg: &str, dev_cfg: &str, sar_source: bool) -> P
     let src_dir = res.join("sources/rom");
     write(&src_dir.join("config"), src_cfg);
     std::fs::create_dir_all(src_dir.join("images")).unwrap();
-    let ap = tar_md5(&[("system.img.ext4.lz4", lz4(&std::fs::read(&sys).unwrap()))]);
+    let sboot = boot_v0(b"samsung-kernel", &ramdisk(&[("init.rc", b"samsung"), ("init.samsung.rc", b"svc")]), "console=null");
+    let ap = tar_md5(&[("boot.img.lz4", lz4(&sboot)), ("system.img.ext4.lz4", lz4(&std::fs::read(&sys).unwrap()))]);
     let csc = tar_md5(&[("odm.img.ext4.lz4", lz4(&std::fs::read(&odm).unwrap()))]);
     zip_of(
         &src_dir.join("images/fw.zip"),
@@ -113,7 +143,8 @@ fn flat_recipe(root: &Path, src_cfg: &str, dev_cfg: &str, sar_source: bool) -> P
     std::fs::create_dir_all(dev_dir.join("images")).unwrap();
     let mut entries = block_ota(&tsys, "system", &fx.join("ota"));
     entries.extend(block_ota(&tven, "vendor", &fx.join("ota")));
-    entries.push(("boot.img".into(), b"ANDROID!".to_vec()));
+    let tboot = boot_v0(b"miui-kernel", &ramdisk(&[("init.rc", b"miui"), ("fstab.qcom", b"/system ext4 verify")]), "console=ttyMSM0");
+    entries.push(("boot.img".into(), tboot));
     let refs: Vec<(&str, Vec<u8>)> = entries.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
     zip_of(&dev_dir.join("images/miui.zip"), &refs);
 
@@ -290,4 +321,45 @@ fn selinux_check_reads_the_legacy_layout() {
     ];
     let want: Vec<String> = want.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     assert_eq!(files, want.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+#[test]
+fn boot_image_gets_the_kernel_cmdline_and_ramdisk_edits() {
+    let t = tempfile::tempdir().unwrap();
+    let src = format!("{SRC_FLAT}SOURCE_BOOT_IMAGE=boot\n");
+    let dev = format!("{DEV_FLAT}DEVICE_BOOT_IMAGE=boot\nDEVICE_BOOT_KERNEL=boot/Image.gz-dtb\nDEVICE_BOOT_CMDLINE_APPEND=androidboot.x=1\nDEVICE_BOOT_CMDLINE_APPEND_DEBUG=androidboot.selinux=permissive\n");
+    let res = flat_recipe(t.path(), &src, &dev, false);
+    std::fs::create_dir_all(res.join("base_devices/sdk28/dev/boot")).unwrap();
+    std::fs::write(res.join("base_devices/sdk28/dev/boot/Image.gz-dtb"), b"debug-kernel").unwrap();
+    write(&res.join("sources/rom/ramdisk.dev.sh"), "cp \"$2/init.samsung.rc\" \"$1/init.samsung.rc\"\n");
+    write(&res.join("base_devices/sdk28/dev/ramdisk.sh"), "sed -i 's/ verify//' \"$1/fstab.qcom\"\n");
+    for (bt, permissive) in [("debug", true), ("release", false)] {
+        let rep = make(&opts(t.path(), res.clone(), bt), &mut |_| {}).unwrap();
+        let img = BootImage::parse(&std::fs::read(&rep.images["boot"]).unwrap()).unwrap();
+        assert_eq!(img.kernel(), b"debug-kernel");
+        assert!(img.cmdline().starts_with("console=ttyMSM0 androidboot.x=1"), "{}", img.cmdline());
+        assert_eq!(img.cmdline().contains("androidboot.selinux=permissive"), permissive, "{bt}: {}", img.cmdline());
+        let (rd, comp) = read_ramdisk(img.ramdisk()).unwrap();
+        assert_eq!(comp, Compression::Gzip);
+        let get = |p: &str| rd.iter().find(|e| e.path == p).map(|e| e.data.clone());
+        assert_eq!(get("init.samsung.rc").unwrap(), b"svc");
+        assert_eq!(get("init.rc").unwrap(), b"miui");
+        assert_eq!(get("fstab.qcom").unwrap(), b"/system ext4");
+        let z = rep.packages.iter().find(|z| z.to_string_lossy().ends_with("_flat.zip")).unwrap();
+        let us = zip_text(z, "META-INF/com/google/android/updater-script");
+        assert!(us.contains("package_extract_file(\"boot.img\", \"/dev/block/bootdevice/by-name/boot\");"), "{us}");
+        let mut a = zip::ZipArchive::new(std::fs::File::open(z).unwrap()).unwrap();
+        let mut b = Vec::new();
+        a.by_name("boot.img").unwrap().read_to_end(&mut b).unwrap();
+        assert_eq!(b, std::fs::read(&rep.images["boot"]).unwrap());
+    }
+}
+
+#[test]
+fn missing_boot_kernel_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let dev = format!("{DEV_FLAT}DEVICE_BOOT_IMAGE=boot\nDEVICE_BOOT_KERNEL=boot/none\n");
+    let res = flat_recipe(t.path(), SRC_FLAT, &dev, false);
+    let e = make(&opts(t.path(), res, "debug"), &mut |_| {}).unwrap_err();
+    assert!(matches!(&e, PError::Config(m) if m.contains("DEVICE_BOOT_KERNEL")), "{e}");
 }
