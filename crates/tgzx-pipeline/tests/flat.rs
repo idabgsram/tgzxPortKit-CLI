@@ -327,16 +327,17 @@ fn selinux_check_reads_the_legacy_layout() {
 fn boot_image_gets_the_kernel_cmdline_and_ramdisk_edits() {
     let t = tempfile::tempdir().unwrap();
     let src = format!("{SRC_FLAT}SOURCE_BOOT_IMAGE=boot\n");
-    let dev = format!("{DEV_FLAT}DEVICE_BOOT_IMAGE=boot\nDEVICE_BOOT_KERNEL=boot/Image.gz-dtb\nDEVICE_BOOT_CMDLINE_APPEND=androidboot.x=1\nDEVICE_BOOT_CMDLINE_APPEND_DEBUG=androidboot.selinux=permissive\n");
+    let dev = format!("{DEV_FLAT}DEVICE_BOOT_IMAGE=boot\nDEVICE_BOOT_KERNEL=boot/Image.gz-dtb\nDEVICE_BOOT_KERNEL_DEBUG=boot/Image.gz-dtb-debug\nDEVICE_BOOT_CMDLINE_APPEND=androidboot.x=1\nDEVICE_BOOT_CMDLINE_APPEND_DEBUG=androidboot.selinux=permissive\n");
     let res = flat_recipe(t.path(), &src, &dev, false);
     std::fs::create_dir_all(res.join("base_devices/sdk28/dev/boot")).unwrap();
-    std::fs::write(res.join("base_devices/sdk28/dev/boot/Image.gz-dtb"), b"debug-kernel").unwrap();
+    std::fs::write(res.join("base_devices/sdk28/dev/boot/Image.gz-dtb"), b"release-kernel").unwrap();
+    std::fs::write(res.join("base_devices/sdk28/dev/boot/Image.gz-dtb-debug"), b"debug-kernel").unwrap();
     write(&res.join("sources/rom/ramdisk.dev.sh"), "cp \"$2/init.samsung.rc\" \"$1/init.samsung.rc\"\n");
     write(&res.join("base_devices/sdk28/dev/ramdisk.sh"), "sed -i 's/ verify//' \"$1/fstab.qcom\"\n");
     for (bt, permissive) in [("debug", true), ("release", false)] {
         let rep = make(&opts(t.path(), res.clone(), bt), &mut |_| {}).unwrap();
         let img = BootImage::parse(&std::fs::read(&rep.images["boot"]).unwrap()).unwrap();
-        assert_eq!(img.kernel(), b"debug-kernel");
+        assert_eq!(img.kernel(), if permissive { &b"debug-kernel"[..] } else { &b"release-kernel"[..] });
         assert!(img.cmdline().starts_with("console=ttyMSM0 androidboot.x=1"), "{}", img.cmdline());
         assert_eq!(img.cmdline().contains("androidboot.selinux=permissive"), permissive, "{bt}: {}", img.cmdline());
         let (rd, comp) = read_ramdisk(img.ramdisk()).unwrap();

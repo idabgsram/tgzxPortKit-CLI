@@ -198,8 +198,8 @@ pub fn build_images(r: &Recipe, inp: &Inputs, l: &Layout, out: &Path) -> PResult
 }
 
 /// `<out>/boot.img` from the target boot image (`DEVICE_BOOT_IMAGE`): the edited ramdisk
-/// (same compression), the kernel from `DEVICE_BOOT_KERNEL` (a file of the device recipe)
-/// when set, `DEVICE_BOOT_CMDLINE_APPEND` and, for debug builds,
+/// (same compression), the kernel from `DEVICE_BOOT_KERNEL` (a file of the device recipe;
+/// `DEVICE_BOOT_KERNEL_DEBUG` instead for debug builds when set) when set, `DEVICE_BOOT_CMDLINE_APPEND` and, for debug builds,
 /// `DEVICE_BOOT_CMDLINE_APPEND_DEBUG` added to the cmdline. `None` without a boot image.
 pub fn build_boot(r: &Recipe, inp: &Inputs, l: &Layout, out: &Path) -> PResult<Option<PathBuf>> {
     let Some(src) = &inp.boot_target else { return Ok(None) };
@@ -208,10 +208,12 @@ pub fn build_boot(r: &Recipe, inp: &Inputs, l: &Layout, out: &Path) -> PResult<O
     let mut ws = Workspace::open(&l.build(RAMDISK))?;
     ws.reconcile()?;
     img.set_ramdisk(write_ramdisk(&workspace_to_cpio(&ws)?, comp)?);
-    if let Some(k) = r.device_cfg.get("DEVICE_BOOT_KERNEL").filter(|k| !k.is_empty()) {
+    let pick = |key: &'static str| r.device_cfg.get(key).filter(|k| !k.is_empty()).map(|k| (key, k));
+    let kernel = if r.is_debug() { pick("DEVICE_BOOT_KERNEL_DEBUG").or_else(|| pick("DEVICE_BOOT_KERNEL")) } else { pick("DEVICE_BOOT_KERNEL") };
+    if let Some((key, k)) = kernel {
         let kp = r.device_dir.join(k);
         if !kp.is_file() {
-            return Err(PError::Config(format!("DEVICE_BOOT_KERNEL: {} not found", kp.display())));
+            return Err(PError::Config(format!("{key}: {} not found", kp.display())));
         }
         img.set_kernel(io(&kp, std::fs::read(&kp))?);
     }
