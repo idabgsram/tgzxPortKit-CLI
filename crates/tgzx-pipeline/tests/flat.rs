@@ -363,3 +363,28 @@ fn missing_boot_kernel_is_refused() {
     let e = make(&opts(t.path(), res, "debug"), &mut |_| {}).unwrap_err();
     assert!(matches!(&e, PError::Config(m) if m.contains("DEVICE_BOOT_KERNEL")), "{e}");
 }
+
+#[test]
+fn block_ota_ranges_past_the_new_data_and_the_ext4_tail_are_kept() {
+    let t = tempfile::tempdir().unwrap();
+    let img = t.path().join("sys.img");
+    ext4(&img, &[("build.prop", b"x")]);
+    let data = std::fs::read(&img).unwrap();
+    let blocks = data.len() / 4096;
+    // new data for the first 4 blocks only, zero up to half, erase further; the ext4 tail is
+    // in no command at all
+    let list = format!("4\n4\n0\n0\nerase 2,4,{}\nnew 2,0,4\nzero 2,4,{}\n", blocks - 8, blocks / 2);
+    let mut br = Vec::new();
+    {
+        let mut w = brotli::CompressorWriter::new(&mut br, 4096, 5, 22);
+        w.write_all(&data[..4 * 4096]).unwrap();
+    }
+    let zip = t.path().join("ota.zip");
+    zip_of(&zip, &[("system.transfer.list", list.into_bytes()), ("system.new.dat.br", br)]);
+    let out = t.path().join("back.img");
+    rebuild_from_ota(&zip, "system", None, &out).unwrap();
+    let back = std::fs::read(&out).unwrap();
+    assert_eq!(back.len(), data.len(), "sized by the ext4 superblock");
+    assert_eq!(&back[..4 * 4096], &data[..4 * 4096]);
+    assert!(back[4 * 4096..].iter().all(|&b| b == 0));
+}

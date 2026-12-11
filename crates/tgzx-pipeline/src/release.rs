@@ -505,32 +505,43 @@ pub fn rebuild_from_ota(zip: &Path, part: &str, key: Option<&[u8; 32]>, out: &Pa
         lines.next();
         lines.next();
     }
-    let f = io(out, File::create(out))?;
-    io(out, f.set_len(total * BLOCK as u64))?;
-    let mut w = BufWriter::with_capacity(1 << 20, f);
-    let mut buf = vec![0u8; BLOCK];
-    let zero = vec![0u8; BLOCK];
+    // `total` counts the blocks written, not the image size: a vendor full OTA leaves
+    // holes and writes or zeroes blocks past it. The image covers every range.
+    let mut cmds = Vec::new();
+    let mut end = total;
     for l in lines {
         let (cmd, arg) = l.split_once(' ').ok_or_else(|| bad(format!("bad line {l:?}")))?;
         let v: Vec<u64> = arg.split(',').map(|x| x.parse()).collect::<Result<_, _>>().map_err(|_| bad(format!("bad ranges {l:?}")))?;
         if v.is_empty() || v[0] as usize != v.len() - 1 || v[0] % 2 != 0 {
             return Err(bad(format!("bad ranges {l:?}")));
         }
+        if !matches!(cmd, "new" | "zero" | "erase") {
+            return Err(bad(format!("command {cmd} is not a full-image command")));
+        }
+        for c in v[1..].chunks(2) {
+            if c[0] > c[1] {
+                return Err(bad(format!("bad range {}-{}", c[0], c[1])));
+            }
+            end = end.max(c[1]);
+        }
+        cmds.push((cmd, v));
+    }
+    let f = io(out, File::create(out))?;
+    io(out, f.set_len(end * BLOCK as u64))?;
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    let mut buf = vec![0u8; BLOCK];
+    let zero = vec![0u8; BLOCK];
+    for (cmd, v) in cmds {
         for c in v[1..].chunks(2) {
             let (s, e) = (c[0], c[1]);
-            if s > e || e > total {
-                return Err(bad(format!("range {s}-{e} outside {total} blocks")));
-            }
             use std::io::{Seek, SeekFrom};
             io(out, w.seek(SeekFrom::Start(s * BLOCK as u64)))?;
             for _ in s..e {
-                match cmd {
-                    "new" => {
-                        data.read_exact(&mut buf).map_err(|e| bad(format!("new data: {e}")))?;
-                        io(out, w.write_all(&buf))?;
-                    }
-                    "zero" | "erase" => io(out, w.write_all(&zero))?,
-                    _ => return Err(bad(format!("command {cmd} is not a full-image command"))),
+                if cmd == "new" {
+                    data.read_exact(&mut buf).map_err(|e| bad(format!("new data: {e}")))?;
+                    io(out, w.write_all(&buf))?;
+                } else {
+                    io(out, w.write_all(&zero))?;
                 }
             }
         }
@@ -540,6 +551,27 @@ pub fn rebuild_from_ota(zip: &Path, part: &str, key: Option<&[u8; 32]>, out: &Pa
         return Err(bad("new data is longer than the transfer list".into()));
     }
     io(out, w.flush())?;
+    drop(w);
+    grow_to_ext4_size(out)
+}
+
+/// Extends a rebuilt image to the size its ext4 superblock records (a block OTA need not
+/// write the zeroed tail of the filesystem). Other images are left as they are.
+fn grow_to_ext4_size(img: &Path) -> PResult<()> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = io(img, std::fs::OpenOptions::new().read(true).write(true).open(img))?;
+    let mut sb = [0u8; 1024];
+    if f.seek(SeekFrom::Start(1024)).is_err() || f.read_exact(&mut sb).is_err() || sb[56..58] != [0x53, 0xef] {
+        return Ok(());
+    }
+    let le = |o: usize| u32::from_le_bytes(sb[o..o + 4].try_into().unwrap()) as u64;
+    let block = 1024u64 << le(24).min(6);
+    let hi = if le(0x60) & 0x80 != 0 { le(0x150) } else { 0 };
+    let size = (le(4) | (hi << 32)) * block;
+    let len = io(img, f.metadata())?.len();
+    if size > len {
+        io(img, f.set_len(size))?;
+    }
     Ok(())
 }
 
