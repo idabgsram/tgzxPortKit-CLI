@@ -358,15 +358,14 @@ impl Finder {
         Ok(None)
     }
 
-    /// The image itself when raw; an unsparsed copy under `out` when sparse.
+    /// The image itself when raw; an unsparsed copy under `out` when sparse, kept for the
+    /// next build while the sparse image does not change.
     fn raw(&self, f: &Path, name: &str) -> PResult<PathBuf> {
         if !is_sparse(f)? {
             return Ok(f.to_path_buf());
         }
-        io(&self.out, std::fs::create_dir_all(&self.out))?;
         let out = self.out.join(format!("{name}.unsparsed.img"));
-        tgzx_fs::sparse::unsparse(f, &out)?;
-        Ok(out)
+        self.cached(&out, f, |d| Ok(tgzx_fs::sparse::unsparse(f, d)?))
     }
 }
 

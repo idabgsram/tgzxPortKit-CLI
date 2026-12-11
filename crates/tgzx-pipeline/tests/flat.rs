@@ -413,3 +413,23 @@ fn zips_carry_no_zip64_fields_for_small_files() {
     }
     assert!(n >= 2);
 }
+
+#[test]
+fn unsparsed_inputs_are_kept_between_builds() {
+    let t = tempfile::tempdir().unwrap();
+    let res = flat_recipe(t.path(), SRC_FLAT, DEV_FLAT, false);
+    // a sparse system image next to the recipe instead of the firmware zip
+    let raw = t.path().join("fx/sys.img");
+    let src_images = res.join("sources/rom/images");
+    tgzx_fs::simg::img2simg(&raw, &src_images.join("system.img"), 4096).unwrap();
+    let inputs = t.path().join("in");
+    let (_, inp) = tgzx_pipeline::load(&res, "rom", "dev", "debug", &inputs).unwrap();
+    let un = inp.source["system"].clone();
+    assert!(un.to_string_lossy().ends_with("system.unsparsed.img"), "{}", un.display());
+    let first = std::fs::metadata(&un).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let (_, inp) = tgzx_pipeline::load(&res, "rom", "dev", "debug", &inputs).unwrap();
+    assert_eq!(inp.source["system"], un);
+    assert_eq!(std::fs::metadata(&un).unwrap().modified().unwrap(), first, "not unsparsed again");
+    assert_eq!(read_image_file(&un, "app/Src.apk").unwrap().unwrap(), b"src");
+}
