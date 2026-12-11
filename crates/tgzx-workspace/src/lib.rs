@@ -8,9 +8,11 @@ mod build;
 mod copy;
 mod db;
 mod extract;
+mod ramdisk;
 
 pub use build::{build_erofs, build_ext4};
 pub use copy::copy_into;
+pub use ramdisk::{ramdisk_to_workspace, workspace_to_cpio};
 
 
 pub use extract::{extract_image, extract_image_checked, extract_tree, host_is_case_insensitive, host_name_problems, ExtractStats};

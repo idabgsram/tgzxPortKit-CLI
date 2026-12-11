@@ -1,6 +1,8 @@
 //! Android image formats: sparse, LP (super), ext4, EROFS, and A/B OTA payloads.
 
 pub mod backing;
+pub mod bootimg;
+pub mod cpio;
 pub mod erofs;
 pub mod error;
 pub mod ext4;
