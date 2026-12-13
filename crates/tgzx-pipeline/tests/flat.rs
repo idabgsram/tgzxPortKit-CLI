@@ -166,6 +166,7 @@ fn opts(t: &Path, res: PathBuf, build_type: &str) -> MakeOptions {
         keep_work: false,
         tbp_key: None,
         adb_keys: None,
+        reodex: None,
     }
 }
 

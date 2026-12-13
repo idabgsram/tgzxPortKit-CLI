@@ -38,6 +38,11 @@ pub struct MakeArgs {
     /// first boot (default: $TGZX_ADB_KEYS, else ~/.android/adbkey.pub when it exists)
     #[arg(long)]
     adb_keys: Option<PathBuf>,
+    /// Regenerate the boot image and odex files the recipes made stale, with the ROM's own
+    /// dex2oat (needs qemu-user). `--reodex=deodex` removes them instead (ART compiles on
+    /// the phone); `--reodex=false` turns it off. Default: DEVICE_REODEX / SOURCE_REODEX
+    #[arg(long, value_name = "MODE", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    reodex: Option<String>,
 }
 
 pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
@@ -59,6 +64,7 @@ pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".android/adbkey.pub")).filter(|p| p.is_file()))
     });
+    let reodex = a.reodex.as_deref().map(tgzx_pipeline::reodex::Mode::parse).transpose()?;
     let o = MakeOptions {
         resources,
         rom: a.rom,
@@ -69,6 +75,7 @@ pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
         keep_work: a.keep_work,
         tbp_key,
         adb_keys,
+        reodex,
     };
     let t0 = std::time::Instant::now();
     let rep = make(&o, &mut |s| eprintln!("[{:>5}s] {s}", t0.elapsed().as_secs()))?;
@@ -86,6 +93,14 @@ pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
             "packages": rep.packages,
             "new_data": rep.new_data,
             "warnings": rep.warnings,
+            "reodex": rep.reodex.as_ref().map(|x| json!({
+                "mode": x.mode.name(),
+                "boot_images": x.images,
+                "odex": x.odex,
+                "removed": x.removed,
+                "stale_in_source": x.stale,
+                "changed_boot_jars": x.changed_bcp,
+            })),
             "seconds": t0.elapsed().as_secs(),
         });
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -101,6 +116,9 @@ pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
         }
         for z in &rep.packages {
             println!("package: {}", z.display());
+        }
+        if let Some(x) = &rep.reodex {
+            println!("{}", x.summary());
         }
         if let Some(n) = &rep.new_data {
             println!("new data: {n}");

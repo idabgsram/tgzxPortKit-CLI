@@ -20,6 +20,7 @@ fn opts(t: &std::path::Path, res: std::path::PathBuf) -> MakeOptions {
         keep_work: false,
         tbp_key: None,
         adb_keys: None,
+        reodex: None,
     }
 }
 

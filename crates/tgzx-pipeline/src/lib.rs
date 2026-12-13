@@ -6,6 +6,7 @@ pub mod images;
 pub mod make;
 pub mod recipe;
 pub mod release;
+pub mod reodex;
 pub mod scripts;
 pub mod stage;
 pub mod tbp;
@@ -28,6 +29,9 @@ pub enum PError {
     /// The SELinux policy does not compile.
     #[error("SELinux: {0}")]
     Selinux(String),
+    /// The reodex stage cannot run or made files that do not check out.
+    #[error("reodex: {0}")]
+    Reodex(String),
     #[error(transparent)]
     Sh(#[from] tgzx_sh::ShError),
     #[error(transparent)]

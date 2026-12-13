@@ -6,9 +6,11 @@ use std::path::PathBuf;
 use crate::config::is_true;
 use crate::images::{build_boot, build_images, check_vintf, build_super, find_secilc, selinux_check};
 use crate::release::{finish, flat_partition_map, new_data_format, output_packages, stamp, target_slot, today, wants_super, FinishOptions};
+use crate::reodex::exec::{find_qemu, QEMU_HINT};
+use crate::reodex::{Mode, ReodexOptions, ReodexReport};
 use crate::scripts::run_all;
 use crate::stage::{prepare, Layout};
-use crate::{io, load, PResult};
+use crate::{io, load, PError, PResult};
 
 #[derive(Debug, Clone)]
 pub struct MakeOptions {
@@ -27,6 +29,8 @@ pub struct MakeOptions {
     /// adb public keys (`adbkey.pub` format) put in the boot ramdisk as `/adb_keys` of debug
     /// builds, so adb is authorized from the first boot. Never stored in a recipe.
     pub adb_keys: Option<PathBuf>,
+    /// Reodex mode from the command line; `None` takes `DEVICE_REODEX` / `SOURCE_REODEX`.
+    pub reodex: Option<Mode>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -43,6 +47,8 @@ pub struct MakeReport {
     /// New-data format of the dynamic zip, if one was written.
     pub new_data: Option<String>,
     pub warnings: Vec<String>,
+    /// What the reodex stage did, when it ran.
+    pub reodex: Option<ReodexReport>,
 }
 
 /// Runs every stage; `progress` receives one line per stage.
@@ -66,6 +72,11 @@ pub fn make(o: &MakeOptions, progress: &mut dyn FnMut(&str)) -> PResult<MakeRepo
         new_data_format(&r, o.tbp_key.as_deref())?;
         flat_partition_map(&r)?;
     }
+    let reodex = crate::reodex::mode(&r, o.reodex)?;
+    if reodex == Mode::Reodex && find_qemu("aarch64").is_none() && find_qemu("arm").is_none() {
+        // the ROM's dex2oat only runs under qemu: say so before hours of work
+        return Err(PError::Reodex(format!("qemu-aarch64 not found: it runs the ROM's own dex2oat on this PC; {QEMU_HINT}")));
+    }
     if build.exists() {
         io(&build, std::fs::remove_dir_all(&build))?;
     }
@@ -78,6 +89,17 @@ pub fn make(o: &MakeOptions, progress: &mut dyn FnMut(&str)) -> PResult<MakeRepo
     rep.scripts = runs.len();
     for s in &runs {
         rep.warnings.extend(s.warnings.iter().map(|w| format!("{}: {w}", s.script.display())));
+    }
+
+    if reodex != Mode::Off {
+        let ro = ReodexOptions { mode: reodex, work: build.join("reodex"), logs: logs.clone() };
+        let rr = crate::reodex::run(&r, &inp, &l, &ro, progress)?;
+        progress(&rr.summary());
+        rep.warnings.extend(rr.warnings.iter().map(|w| format!("reodex: {w}")));
+        rep.reodex = Some(rr);
+        if !o.keep_work && ro.work.exists() {
+            io(&ro.work, std::fs::remove_dir_all(&ro.work))?;
+        }
     }
 
     progress("checking VINTF manifests");
