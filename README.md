@@ -236,6 +236,67 @@ Other useful options: `--tools <dir>` to add a tools folder of your own (searche
 the cache folder), `--tbp-key <file>` to use another key, `--json` for output a script can
 read.
 
+### Faster first boot: reodex (optional)
+
+A ROM comes with its Java code already compiled for the phone: a **boot image**
+(`system/framework/<cpu>/boot*.art`, `.oat`, `.vdex`) and **odex** files next to jars and
+apps (`.../oat/<cpu>/*.odex`, `.vdex`). When your recipes patch a jar or an app, for
+example `framework.jar` or `services.jar`, those compiled files no longer match. The phone
+notices, throws them away and compiles everything again. You see this as a very slow first
+boot, sometimes with an "Optimizing apps" screen, and the phone stays slower until it is
+done.
+
+The reodex step fixes this during the build. It is **off** unless you turn it on.
+
+| Setting | What it does |
+| --- | --- |
+| `DEVICE_REODEX=true` in the device `config` (or `SOURCE_REODEX=true` in the ROM `config`) | compile the out-of-date files again |
+| `DEVICE_REODEX=deodex` | only delete the out-of-date files: the phone compiles them on its first boot. Slow, but always safe |
+| `DEVICE_REODEX=false`, or no setting | do nothing (the default) |
+
+`tgzx make ... --reodex` does the same for one build without changing a recipe
+(`--reodex=deodex` and `--reodex=false` work too). The command line wins over the device
+`config`, and the device `config` wins over the ROM `config`.
+
+What it does:
+
+1. It compares every jar and app of the built partitions with the ones in the source ROM.
+   Only the dex code counts, so a change in an app's resources or manifest does not make
+   anything out of date.
+2. If a jar of the boot image changed, it builds the boot image again, and then every
+   odex file, because they all depend on it. If only `services.jar` or an app changed, it
+   only rebuilds the odex files of those (and of the jars that load them).
+3. It compiles with the ROM's own `dex2oat`, the exact one the phone has, taken from the
+   built images (`/system/bin` on Android 8.1 and 9, the ART module on Android 10 and
+   newer). It uses the same settings the ROM was built with: the compiler filter of each
+   old file, the boot image profile when the ROM has one, the boot image address, and
+   the CPU settings from the ROM (`dalvik.vm.isa.<cpu>.variant` / `.features`).
+4. It checks every new odex file: each one must point at the new boot image. If one does
+   not, the build stops.
+
+Files that were already out of date in the source ROM itself (this happens with some
+prebuilt apps) are left as they are.
+
+Requirements:
+
+- **qemu user-mode emulation.** The ROM's `dex2oat` is a phone program, so it runs through
+  `qemu-aarch64`. Install it once: `sudo apt install qemu-user-static` on Debian/Ubuntu,
+  `sudo dnf install qemu-user-static` on Fedora, `sudo pacman -S qemu-user-static` on Arch.
+  If you keep qemu somewhere else, set `TGZX_QEMU` to the path of `qemu-aarch64`. Without
+  qemu, `make` stops at the start with a message; use `DEVICE_REODEX=deodex` instead.
+- Time and space: it compiles hundreds of files. Expect it to add several minutes to a
+  build (more for a full boot image rebuild).
+
+Supported: Android 8.1 up to 16.
+
+If the CPU settings found in the ROM do not suit your phone, set them in the device
+`config`, for example `DEVICE_REODEX_ARM64_VARIANT=cortex-a55` and
+`DEVICE_REODEX_ARM64_FEATURES=default` (`ARM_` for 32-bit).
+
+Every `dex2oat` run writes its full output to `work/logs/<rom>_<device>/reodex/`. If the
+step fails, look there first. When in doubt, switch to `DEVICE_REODEX=deodex`: the ROM then
+boots slower the first time, but it boots.
+
 ## The release zip
 
 With `release`, and when the device recipe says `DEVICE_BUILD_OUTPUT=dynamic_zip`, `make`
