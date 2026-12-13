@@ -456,3 +456,27 @@ fn debug_boot_ramdisk_gets_the_adb_keys() {
         }
     }
 }
+
+#[test]
+fn a_broken_vintf_manifest_fails_the_build() {
+    let t = tempfile::tempdir().unwrap();
+    let res = flat_recipe(t.path(), SRC_FLAT, DEV_FLAT, false);
+    // the attribute value lost its quotes, like a shell quoting slip in a recipe sed
+    write(
+        &res.join("base_devices/sdk28/dev/vendor.sh"),
+        "mkdir -p \"$1/etc/vintf\"\necho '<manifest version=\"1.0\" type=\"device\"><hal format=hidl><name>x</name></hal></manifest>' > \"$1/etc/vintf/manifest.xml\"\n",
+    );
+    let e = make(&opts(t.path(), res, "debug"), &mut |_| {}).unwrap_err();
+    assert!(matches!(&e, PError::Config(m) if m.contains("etc/vintf/manifest.xml") && m.contains("not well-formed")), "{e}");
+}
+
+#[test]
+fn a_well_formed_vintf_manifest_passes() {
+    let t = tempfile::tempdir().unwrap();
+    let res = flat_recipe(t.path(), SRC_FLAT, DEV_FLAT, false);
+    write(
+        &res.join("base_devices/sdk28/dev/vendor.sh"),
+        "mkdir -p \"$1/etc/vintf\"\necho '<manifest version=\"1.0\" type=\"device\"><hal format=\"hidl\"><name>x</name></hal></manifest>' > \"$1/etc/vintf/manifest.xml\"\n",
+    );
+    make(&opts(t.path(), res, "debug"), &mut |_| {}).unwrap();
+}

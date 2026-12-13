@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::config::is_true;
-use crate::images::{build_boot, build_images, build_super, find_secilc, selinux_check};
+use crate::images::{build_boot, build_images, check_vintf, build_super, find_secilc, selinux_check};
 use crate::release::{finish, flat_partition_map, new_data_format, output_packages, stamp, target_slot, today, wants_super, FinishOptions};
 use crate::scripts::run_all;
 use crate::stage::{prepare, Layout};
@@ -79,6 +79,11 @@ pub fn make(o: &MakeOptions, progress: &mut dyn FnMut(&str)) -> PResult<MakeRepo
     for s in &runs {
         rep.warnings.extend(s.warnings.iter().map(|w| format!("{}: {w}", s.script.display())));
     }
+
+    progress("checking VINTF manifests");
+    let mut built: Vec<String> = inp.copy.iter().chain(&inp.use_).chain(&inp.create).cloned().collect();
+    built.dedup();
+    check_vintf(&l, &built)?;
 
     progress("checking SELinux policy");
     if let Some(w) = selinux_check(&inp, &l, &logs, find_secilc().as_deref())? {

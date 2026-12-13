@@ -22,6 +22,29 @@ pub fn find_secilc() -> Option<PathBuf> {
     std::env::split_paths(&path).map(|d| d.join("secilc")).find(|p| p.is_file())
 }
 
+/// VINTF manifests and compatibility matrices of the build workspaces (`etc/vintf/*.xml`,
+/// also below `system/` for system-as-root trees) must be well-formed XML: a broken device
+/// manifest makes hwservicemanager drop every vendor HAL at boot. Returns the files checked.
+pub fn check_vintf(l: &Layout, parts: &[String]) -> PResult<usize> {
+    let mut n = 0;
+    for p in parts {
+        let t = Layout::tree(&l.build(p));
+        for dir in [t.join("etc/vintf"), t.join("system/etc/vintf")] {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|f| f.extension().is_some_and(|x| x == "xml")).collect();
+            files.sort();
+            for f in files {
+                let text = io(&f, std::fs::read_to_string(&f))?;
+                if let Err(e) = roxmltree::Document::parse(&text) {
+                    return Err(PError::Config(format!("{p}: {}: not well-formed XML: {e}", f.strip_prefix(&t).unwrap_or(&f).display())));
+                }
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
+}
+
 /// `ro.vendor.build.version.sdk` of the vendor build workspace, if there is one.
 pub fn vendor_sdk(l: &Layout) -> Option<u32> {
     let t = std::fs::read_to_string(Layout::tree(&l.build("vendor")).join("build.prop")).ok()?;
