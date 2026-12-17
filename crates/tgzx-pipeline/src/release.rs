@@ -605,7 +605,7 @@ pub fn op_list(parts: &[OtaPart], super_size: u64, slot: TargetSlot) -> String {
 }
 
 /// The banner every updater script starts with, up to the model check.
-fn banner() -> Vec<String> {
+pub(crate) fn banner() -> Vec<String> {
     [
         "ui_print(\"================================\");",
         "ui_print(\"\");",
@@ -1119,7 +1119,7 @@ fn super_zip(r: &Recipe, out: &Path, o: &FinishOptions) -> PResult<PathBuf> {
 /// Everything the old engine did after building the images: post-build scripts
 /// (source `post-build.<device>.sh`, then device `post-build.sh`), then for release
 /// builds the `super_zip` or else `dynamic_zip` package, for `debug_public` the
-/// `super_zip`; `flat_zip` for every build type. `images` are the raw partition images of `out` (by partition name).
+/// `super_zip`; `flat_zip` and `shell_zip` for every build type. `images` are the raw partition images of `out` (by partition name).
 pub fn finish(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &FinishOptions) -> PResult<FinishReport> {
     let mut rep = FinishReport::default();
     let runs = run_post_build(r, out, &o.tools)?;
@@ -1134,6 +1134,10 @@ pub fn finish(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &Fi
         let (zip, desc) = flat_zip(r, images, out, o)?;
         rep.packages.push(zip);
         rep.new_data = Some(desc);
+    }
+    if pk.contains("shell_zip") {
+        // old recoveries (shell update-binary, raw block nodes): every build type
+        rep.packages.push(crate::shellzip::shell_zip(r, images, out, o)?);
     }
     if bt.starts_with("release") {
         if pk.contains("super_zip") {

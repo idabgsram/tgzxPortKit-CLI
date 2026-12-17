@@ -8,6 +8,7 @@ pub mod recipe;
 pub mod release;
 pub mod reodex;
 pub mod scripts;
+pub mod shellzip;
 pub mod stage;
 pub mod tbp;
 
