@@ -258,6 +258,47 @@ pub fn write_cpio(entries: &[CpioEntry]) -> Vec<u8> {
     out
 }
 
+/// Magic of the 512-byte MediaTek header (`KERNEL`, `ROOTFS`, `RECOVERY`) that older MTK
+/// boot images put in front of the kernel and the ramdisk.
+pub const MTK_MAGIC: [u8; 4] = [0x88, 0x16, 0x88, 0x58];
+/// Size of the MediaTek header.
+pub const MTK_HEADER_SIZE: usize = 512;
+
+/// Splits a MediaTek header off `data`: its name (`ROOTFS`, ...) and the payload. Data without
+/// the header comes back whole with `None`.
+pub fn mtk_split(data: &[u8]) -> FsResult<(Option<String>, &[u8])> {
+    if data.len() < 8 || data[..4] != MTK_MAGIC {
+        return Ok((None, data));
+    }
+    if data.len() < MTK_HEADER_SIZE {
+        return Err(FsError::InvalidFormat("MTK header: shorter than 512 bytes".into()));
+    }
+    let size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let body = &data[MTK_HEADER_SIZE..];
+    if size > body.len() {
+        return Err(FsError::InvalidFormat(format!("MTK header: size {size} past the end ({})", body.len())));
+    }
+    let name = &data[8..40];
+    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    Ok((Some(String::from_utf8_lossy(&name[..end]).into_owned()), &body[..size]))
+}
+
+/// `payload` behind a MediaTek header named `name` (at most 32 bytes), as MTK tools write it:
+/// magic, size, name zero padded to 32 bytes, the rest of the 512 bytes 0xff.
+pub fn mtk_wrap(name: &str, payload: &[u8]) -> FsResult<Vec<u8>> {
+    if name.len() > 32 {
+        return Err(FsError::InvalidFormat(format!("MTK header: name {name:?} longer than 32 bytes")));
+    }
+    let size = u32::try_from(payload.len()).map_err(|_| FsError::InvalidFormat("MTK header: payload over 4 GiB".into()))?;
+    let mut out = vec![0xffu8; MTK_HEADER_SIZE];
+    out[..4].copy_from_slice(&MTK_MAGIC);
+    out[4..8].copy_from_slice(&size.to_le_bytes());
+    out[8..40].fill(0);
+    out[8..8 + name.len()].copy_from_slice(name.as_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
 /// Decompresses and reads a ramdisk image.
 pub fn read_ramdisk(data: &[u8]) -> FsResult<(Vec<CpioEntry>, Compression)> {
     let (raw, c) = decompress(data)?;
@@ -298,6 +339,30 @@ mod tests {
         assert_eq!(r, want);
         assert_eq!(write_cpio(&r), a, "deterministic");
         assert_eq!(r.iter().find(|x| x.path == "charger").unwrap().symlink_target().as_deref(), Some("/sbin/charger"));
+    }
+
+    #[test]
+    fn mtk_header_round_trip() {
+        let img = write_ramdisk(&sample(), Compression::Gzip).unwrap();
+        let w = mtk_wrap("ROOTFS", &img).unwrap();
+        assert_eq!(w.len(), img.len() + MTK_HEADER_SIZE);
+        assert_eq!(&w[..4], &MTK_MAGIC);
+        assert!(w[40..MTK_HEADER_SIZE].iter().all(|&b| b == 0xff));
+        let (name, body) = mtk_split(&w).unwrap();
+        assert_eq!(name.as_deref(), Some("ROOTFS"));
+        assert_eq!(body, &img[..]);
+        // trailing padding after the payload is not part of it
+        let mut padded = w.clone();
+        padded.extend_from_slice(&[0u8; 100]);
+        assert_eq!(mtk_split(&padded).unwrap().1, &img[..]);
+        // no header: data comes back whole
+        let (none, same) = mtk_split(&img).unwrap();
+        assert!(none.is_none());
+        assert_eq!(same, &img[..]);
+        assert!(mtk_wrap(&"x".repeat(33), b"").is_err());
+        let mut short = w[..MTK_HEADER_SIZE].to_vec();
+        short[4..8].copy_from_slice(&10u32.to_le_bytes());
+        assert!(mtk_split(&short).is_err());
     }
 
     #[test]

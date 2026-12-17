@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use tgzx_fs::bootimg::BootImage;
-use tgzx_fs::cpio::read_ramdisk;
+use tgzx_fs::cpio::{mtk_split, read_ramdisk};
 use tgzx_workspace::{copy_into, extract_image, ramdisk_to_workspace, Kind, Workspace};
 
 use crate::config::is_true;
@@ -150,7 +150,8 @@ pub fn prepare(r: &Recipe, inp: &Inputs, l: &Layout) -> PResult<Vec<String>> {
 /// The ramdisk of boot image `boot` as a fresh workspace at `dir`.
 fn ramdisk_into(boot: &Path, dir: &Path, label: &str) -> PResult<()> {
     let img = BootImage::parse(&io(boot, std::fs::read(boot))?)?;
-    let (entries, _) = read_ramdisk(img.ramdisk())?;
+    // older MediaTek boot images carry a 512-byte ROOTFS header in front of the ramdisk
+    let (entries, _) = read_ramdisk(mtk_split(img.ramdisk())?.1)?;
     fresh(dir)?;
     let mut ws = Workspace::create(dir)?;
     ramdisk_to_workspace(&entries, &mut ws, label)?;

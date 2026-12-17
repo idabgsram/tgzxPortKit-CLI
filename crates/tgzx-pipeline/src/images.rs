@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use tgzx_fs::lp::{lpmake, LpGroup, LpMakeArgs, LpPartition};
 use tgzx_fs::bootimg::BootImage;
-use tgzx_fs::cpio::{read_ramdisk, write_ramdisk};
+use tgzx_fs::cpio::{mtk_split, mtk_wrap, read_ramdisk, write_ramdisk};
 use tgzx_workspace::{build_erofs, build_ext4, workspace_to_cpio, Workspace};
 
 use crate::config::{is_true, parse_config};
@@ -228,7 +228,10 @@ pub fn build_images(r: &Recipe, inp: &Inputs, l: &Layout, out: &Path) -> PResult
 pub fn build_boot(r: &Recipe, inp: &Inputs, l: &Layout, out: &Path, adb_keys: Option<&Path>) -> PResult<Option<PathBuf>> {
     let Some(src) = &inp.boot_target else { return Ok(None) };
     let mut img = BootImage::parse(&io(src, std::fs::read(src))?)?;
-    let (_, comp) = read_ramdisk(img.ramdisk())?;
+    // older MediaTek boot images: keep the ramdisk header (ROOTFS) the bootloader expects
+    let (mtk, rd) = mtk_split(img.ramdisk())?;
+    let mtk = mtk.map(|n| n.to_string());
+    let (_, comp) = read_ramdisk(rd)?;
     let mut ws = Workspace::open(&l.build(RAMDISK))?;
     ws.reconcile()?;
     let mut entries = workspace_to_cpio(&ws)?;
@@ -247,7 +250,11 @@ pub fn build_boot(r: &Recipe, inp: &Inputs, l: &Layout, out: &Path, adb_keys: Op
         });
         entries.sort_by(|a, b| a.path.cmp(&b.path));
     }
-    img.set_ramdisk(write_ramdisk(&entries, comp)?);
+    let rd = write_ramdisk(&entries, comp)?;
+    img.set_ramdisk(match &mtk {
+        Some(name) => mtk_wrap(name, &rd)?,
+        None => rd,
+    });
     let pick = |key: &'static str| r.device_cfg.get(key).filter(|k| !k.is_empty()).map(|k| (key, k));
     let kernel = if r.is_debug() { pick("DEVICE_BOOT_KERNEL_DEBUG").or_else(|| pick("DEVICE_BOOT_KERNEL")) } else { pick("DEVICE_BOOT_KERNEL") };
     if let Some((key, k)) = kernel {
