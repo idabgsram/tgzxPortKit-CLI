@@ -375,3 +375,26 @@ fn sha256sum_of_files_and_stdin() {
     assert_eq!(t.read("s3"), format!("{abc}\n"));
     assert_eq!(t.read("s4"), format!("{abc}  f\n{empty}  g\n"));
 }
+
+#[cfg(unix)]
+#[test]
+fn writes_to_a_shared_file_leave_the_other_workspace_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = setup();
+    let big = vec![0u8; 70_000];
+    let out = tempfile::tempdir().unwrap();
+    for f in ["a", "b", "c"] {
+        t.put(f, &big);
+        let h = t.tree().join(f);
+        std::fs::hard_link(&h, out.path().join(f)).unwrap();
+        std::fs::set_permissions(&h, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    t.put("new", b"new");
+    t.ok("cp $1/new $1/a\nprintf x | tee -a $1/b > /dev/null\ncp $1/c $1/d\nprintf y >> $1/d\n");
+    assert_eq!(t.read("a"), "new");
+    assert_eq!(std::fs::read(t.tree().join("b")).unwrap().len(), big.len() + 1);
+    assert_eq!(std::fs::read(t.tree().join("d")).unwrap().len(), big.len() + 1);
+    for f in ["a", "b", "c"] {
+        assert_eq!(std::fs::read(out.path().join(f)).unwrap(), big, "{f} outside changed");
+    }
+}

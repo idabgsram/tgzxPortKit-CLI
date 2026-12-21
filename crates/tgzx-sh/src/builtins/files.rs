@@ -366,7 +366,7 @@ impl Op<'_> {
                     Loc::Host(p, _) => p.clone(),
                     Loc::Null => return Ok(()),
                 };
-                std::fs::copy(&from, &to).map_err(|e| format!("{arg}: {e}"))?;
+                tgzx_workspace::copy_private(&from, &to).map_err(|e| format!("{arg}: {e}"))?;
                 if let Loc::Ws(i, rel) = dst {
                     let e = self.copy_meta(*i, rel, Kind::File, node, preserve, existing.as_ref())?;
                     self.put(*i, &e)?;

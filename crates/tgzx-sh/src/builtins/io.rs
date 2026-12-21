@@ -80,6 +80,9 @@ impl Io<'_, '_> {
 
     pub fn write(&self, arg: &str, data: &[u8], append: bool) -> R<()> {
         let Some(p) = self.host_w(arg)? else { return Ok(()) };
+        // a file shared with another workspace gets content of its own first
+        let guard = if append { tgzx_workspace::unshare(&p) } else { tgzx_workspace::release(&p) };
+        guard.map_err(|e| fail(format!("{arg}: {}", e.kind())))?;
         let r = if append {
             std::fs::OpenOptions::new().create(true).append(true).open(&p).and_then(|mut f| f.write_all(data))
         } else {

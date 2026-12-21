@@ -143,6 +143,9 @@ impl ProcessLauncher for Launcher {
 
         if program.parent() == Some(ctx.bin_dir.as_path()) {
             if let Some(java) = &ctx.host_java {
+                for a in &req.args {
+                    let _ = tgzx_workspace::unshare(&req.working_dir.join(a));
+                }
                 req.program = java.clone();
                 return DefaultProcessLauncher.spawn(req);
             }

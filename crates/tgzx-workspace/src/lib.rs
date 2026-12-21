@@ -11,7 +11,7 @@ mod extract;
 mod ramdisk;
 
 pub use build::{build_erofs, build_ext4};
-pub use copy::copy_into;
+pub use copy::{copy_into, copy_private, release, unshare, LINK_MIN};
 pub use ramdisk::{ramdisk_to_workspace, workspace_to_cpio};
 
 
@@ -408,6 +408,7 @@ impl Workspace {
         if host.is_dir() {
             std::fs::remove_dir_all(&host)?;
         }
+        copy::release(&host)?;
         std::fs::write(&host, b"")?;
         Ok(())
     }

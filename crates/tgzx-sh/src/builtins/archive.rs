@@ -209,6 +209,7 @@ fn unzip(io: &mut Io, args: &[String]) -> R<i32> {
         if let Some(p) = target.parent() {
             fs::create_dir_all(p).map_err(|x| ze(&name, x))?;
         }
+        tgzx_workspace::release(&target).map_err(|x| ze(&name, x))?;
         let mut out = fs::File::create(&target).map_err(|x| ze(&name, x))?;
         std::io::copy(&mut e, &mut out).map_err(|x| ze(&name, x))?;
         if !o.has('q') {
@@ -251,6 +252,7 @@ fn xz(io: &mut Io, args: &[String]) -> R<i32> {
             if tp.exists() && !o.has('f') {
                 return Err(fail(format!("{target}: file exists")));
             }
+            tgzx_workspace::release(&tp).map_err(|e| ze(&target, e))?;
             fs::write(&tp, &out).map_err(|e| ze(&target, e))?;
             if !o.has('k') {
                 let sp = io.host_w(f)?.ok_or_else(|| fail(format!("{f}: not a file")))?;

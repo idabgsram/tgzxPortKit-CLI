@@ -69,3 +69,75 @@ fn clone_is_independent_and_delete_tree_removes_host_files() {
     assert!(a.get("d/f").unwrap().is_some() && a.host_path("d/f").unwrap().is_file());
     assert_eq!(b.delete_tree("missing").unwrap(), 0);
 }
+
+#[cfg(unix)]
+fn ino(p: &std::path::Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).unwrap().ino()
+}
+
+#[cfg(unix)]
+#[test]
+fn clone_shares_large_binary_files_and_unshare_makes_them_private() {
+    use tgzx_workspace::{release, unshare, LINK_MIN};
+    let t = tempfile::tempdir().unwrap();
+    let mut a = Workspace::create(&t.path().join("a")).unwrap();
+    let big = vec![0u8; LINK_MIN as usize];
+    add(&mut a, e("big", Kind::File, 0o644, 0, "c"), &big);
+    add(&mut a, e("big2", Kind::File, 0o644, 0, "c"), &big);
+    add(&mut a, e("text", Kind::File, 0o644, 0, "c"), &vec![b'a'; LINK_MIN as usize]);
+    add(&mut a, e("small", Kind::File, 0o644, 0, "c"), b"\0x");
+    let b = a.clone_to(&t.path().join("b")).unwrap();
+    let (ah, bh) = (a.host_path("big").unwrap(), b.host_path("big").unwrap());
+    assert_eq!(ino(&ah), ino(&bh), "large binary file is shared");
+    for f in ["text", "small"] {
+        let (x, y) = (a.host_path(f).unwrap(), b.host_path(f).unwrap());
+        assert_ne!(ino(&x), ino(&y), "{f} is copied");
+        std::fs::write(&y, b"changed").unwrap();
+        assert_ne!(std::fs::read(&x).unwrap(), b"changed");
+    }
+    // a shared file refuses writes in place: nothing can change the other workspace silently
+    assert!(std::fs::OpenOptions::new().append(true).open(&bh).is_err());
+    unshare(&bh).unwrap();
+    assert_ne!(ino(&ah), ino(&bh));
+    assert_eq!(std::fs::read(&bh).unwrap(), big, "unshare keeps the content");
+    std::fs::write(&bh, b"new").unwrap();
+    assert_eq!(std::fs::read(&ah).unwrap(), big, "the source is untouched");
+    // release drops the shared name so a new file can be created there
+    let b2 = b.host_path("big2").unwrap();
+    release(&b2).unwrap();
+    assert!(!b2.exists());
+    std::fs::write(&b2, b"fresh").unwrap();
+    assert_eq!(std::fs::read(a.host_path("big2").unwrap()).unwrap(), big);
+    // private and missing files are left alone
+    unshare(&bh).unwrap();
+    release(&bh).unwrap();
+    assert_eq!(std::fs::read(&bh).unwrap(), b"new");
+    unshare(&t.path().join("missing")).unwrap();
+    release(&t.path().join("missing")).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn copy_into_shares_large_binary_files_and_replaces_shared_ones() {
+    use tgzx_workspace::LINK_MIN;
+    let t = tempfile::tempdir().unwrap();
+    let mut src = Workspace::create(&t.path().join("s")).unwrap();
+    let mut dst = Workspace::create(&t.path().join("d")).unwrap();
+    let big = vec![0u8; LINK_MIN as usize + 1];
+    add(&mut src, e("p", Kind::Dir, 0o755, 0, "c"), b"");
+    add(&mut src, e("p/big", Kind::File, 0o644, 0, "c"), &big);
+    add(&mut src, e("p/t", Kind::File, 0o644, 0, "c"), b"one");
+    add(&mut dst, e("q", Kind::Dir, 0o755, 0, "c"), b"");
+    copy_into(&mut dst, "q", &src, "p").unwrap();
+    assert_eq!(ino(&src.host_path("p/big").unwrap()), ino(&dst.host_path("q/big").unwrap()));
+    // a second source overwrites the shared file without touching the first source
+    let mut src2 = Workspace::create(&t.path().join("s2")).unwrap();
+    add(&mut src2, e("p", Kind::Dir, 0o755, 0, "c"), b"");
+    add(&mut src2, e("p/big", Kind::File, 0o644, 0, "c"), b"two");
+    copy_into(&mut dst, "q", &src2, "p").unwrap();
+    assert_eq!(std::fs::read(dst.host_path("q/big").unwrap()).unwrap(), b"two");
+    assert_eq!(std::fs::read(src.host_path("p/big").unwrap()).unwrap(), big);
+    std::fs::write(dst.host_path("q/big").unwrap(), b"three").unwrap();
+    assert_eq!(std::fs::read(src2.host_path("p/big").unwrap()).unwrap(), b"two");
+}
