@@ -66,6 +66,29 @@ fn tail(io: &mut Io, args: &[String]) -> R<i32> {
     Ok(0)
 }
 
+/// `sha256sum [FILE...]`: GNU output (`<hex>  <name>`); stdin is named `-`.
+fn sha256sum(io: &mut Io, args: &[String]) -> R<i32> {
+    use sha2::{Digest, Sha256};
+    let o = opts(args, "", "", &[], false)?;
+    let line = |io: &mut Io, data: &[u8], name: &str| {
+        let hex: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+        io.out.extend_from_slice(format!("{hex}  {name}\n").as_bytes());
+    };
+    if o.ops.is_empty() {
+        let d = io.stdin()?;
+        line(io, &d, "-");
+        return Ok(0);
+    }
+    let mut st = 0;
+    for f in &o.ops {
+        match io.read(f) {
+            Ok(d) => line(io, &d, f),
+            Err(e) => st = io.soft(e)?,
+        }
+    }
+    Ok(st)
+}
+
 fn wc(io: &mut Io, args: &[String]) -> R<i32> {
     let o = opts(args, "lc", "", &[], false)?;
     if o.flags.is_empty() {
@@ -497,6 +520,7 @@ io_builtin!(Tee, "copy stdin to files and stdout", tee);
 io_builtin!(Head, "first lines", head);
 io_builtin!(Tail, "last lines", tail);
 io_builtin!(Wc, "count lines", wc);
+io_builtin!(Sha256sum, "SHA-256 checksums", sha256sum);
 io_builtin!(Cut, "select fields", cut);
 io_builtin!(Tr, "translate or delete characters", tr);
 io_builtin!(Uniq, "drop adjacent duplicate lines", uniq);
@@ -513,6 +537,7 @@ pub(crate) fn register(m: &mut HashMap<String, Registration<Ext>>) {
     m.insert("head".into(), Registration::of::<Head>());
     m.insert("tail".into(), Registration::of::<Tail>());
     m.insert("wc".into(), Registration::of::<Wc>());
+    m.insert("sha256sum".into(), Registration::of::<Sha256sum>());
     m.insert("cut".into(), Registration::of::<Cut>());
     m.insert("tr".into(), Registration::of::<Tr>());
     m.insert("uniq".into(), Registration::of::<Uniq>());

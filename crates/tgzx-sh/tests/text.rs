@@ -360,3 +360,18 @@ fn sed_deletes_one_hal_block_of_a_vintf_manifest() {
     t.ok("sed -i '/<hal format=\"hidl\">/{N;/<name>android\\.hardware\\.nfc<\\/name>/{:a;N;/<\\/hal>/!ba;d}}' $1/m.xml\n");
     assert_eq!(t.read("m.xml"), format!("<manifest>\n{}{}</manifest>\n", hal("a.b"), hal("c.d")));
 }
+
+#[test]
+fn sha256sum_of_files_and_stdin() {
+    let t = setup();
+    t.put("f", b"abc");
+    t.put("g", b"");
+    t.ok("sha256sum $1/f > $1/s1\nsha256sum < $1/f > $1/s2\nsha256sum $1/f | cut -d\" \" -f1 > $1/s3\ncd $1 && sha256sum f g > $1/s4\n");
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    assert!(t.read("s1").starts_with(&format!("{abc}  ")), "{}", t.read("s1"));
+    assert!(t.read("s1").ends_with("/f\n"));
+    assert_eq!(t.read("s2"), format!("{abc}  -\n"));
+    assert_eq!(t.read("s3"), format!("{abc}\n"));
+    assert_eq!(t.read("s4"), format!("{abc}  f\n{empty}  g\n"));
+}

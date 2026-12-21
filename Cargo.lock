@@ -2789,6 +2789,7 @@ dependencies = [
  "fancy-regex 0.14.0",
  "lzma-rust2",
  "regex",
+ "sha2 0.10.9",
  "tempfile",
  "tgzx-workspace",
  "thiserror",
