@@ -39,7 +39,7 @@ impl Workspace {
         for r in rows {
             let (id, path, kind, mode, uid, gid, mtime, target, mtime_nsec) = r?;
             let size = match kind {
-                Kind::File => std::fs::metadata(self.host_path(&path)?)?.len(),
+                Kind::File => crate::lazy::content_len(&self.host_path(&path)?)?,
                 Kind::Symlink => target.as_deref().map_or(0, |t| t.len() as u64),
                 _ => 0,
             };
@@ -117,12 +117,15 @@ fn fix(n: &mut FileNode, depth: u32) {
 impl FileSource for Workspace {
     fn size(&self, id: u64) -> FsResult<u64> {
         let p = self.path_of(id)?;
-        Ok(std::fs::metadata(self.host_path(&p).map_err(|e| FsError::InvalidFormat(e.to_string()))?)?.len())
+        Ok(crate::lazy::content_len(&self.host_path(&p).map_err(|e| FsError::InvalidFormat(e.to_string()))?)?)
     }
 
     fn read_to(&self, id: u64, out: &mut dyn std::io::Write) -> FsResult<u64> {
         let p = self.path_of(id)?;
         let host = self.host_path(&p).map_err(|e| FsError::InvalidFormat(e.to_string()))?;
+        if let Some(s) = crate::lazy::stub(&host)? {
+            return Ok(crate::lazy::stub_read_to(&s, out)?);
+        }
         let mut f = std::fs::File::open(host)?;
         Ok(std::io::copy(&mut f, out)?)
     }

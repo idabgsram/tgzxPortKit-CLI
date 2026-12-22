@@ -37,6 +37,33 @@ pub fn extract_image_checked(
     case_insensitive: bool,
     windows_names: bool,
 ) -> WsResult<ExtractStats> {
+    checked(image, ws, source_label, case_insensitive, windows_names, None)
+}
+
+/// [`extract_image`], leaving large binary files in `image` as lazy files (see the `lazy`
+/// module): `image` must stay where it is for as long as the workspace is used.
+pub fn extract_image_lazy(image: &Path, ws: &mut Workspace, source_label: &str) -> WsResult<ExtractStats> {
+    let ci = host_is_case_insensitive(ws.tree())?;
+    let abs = std::path::absolute(image)?;
+    checked(image, ws, source_label, ci, cfg!(windows), Some(&abs))
+}
+
+/// The image at `image` as a content source (file ids are those of its tree).
+pub(crate) fn open_source(image: &Path) -> WsResult<std::rc::Rc<dyn FileSource>> {
+    Ok(match detect(image)? {
+        Fs::Ext4 => std::rc::Rc::new(Ext4Image::open(image)?),
+        Fs::Erofs => std::rc::Rc::new(ErofsImage::open(image)?),
+    })
+}
+
+fn checked(
+    image: &Path,
+    ws: &mut Workspace,
+    source_label: &str,
+    case_insensitive: bool,
+    windows_names: bool,
+    lazy: Option<&Path>,
+) -> WsResult<ExtractStats> {
     let check = |root: &FileNode| {
         let p = host_name_problems(root, case_insensitive, windows_names);
         if p.is_empty() { Ok(()) } else { Err(WsError::Collision(p)) }
@@ -46,13 +73,13 @@ pub fn extract_image_checked(
             let img = Ext4Image::open(image)?;
             let root = img.build_tree()?;
             check(&root)?;
-            extract_tree(&root, &img, ws, source_label)
+            tree_into(&root, &img, ws, source_label, lazy)
         }
         Fs::Erofs => {
             let img = ErofsImage::open(image)?;
             let root = img.build_tree()?;
             check(&root)?;
-            extract_tree(&root, &img, ws, source_label)
+            tree_into(&root, &img, ws, source_label, lazy)
         }
     }
 }
@@ -143,11 +170,21 @@ fn windows_name_ok(name: &str) -> bool {
 
 /// Extracts `root` (a tree of `src`) into `ws`.
 pub fn extract_tree(root: &FileNode, src: &dyn FileSource, ws: &mut Workspace, source_label: &str) -> WsResult<ExtractStats> {
+    tree_into(root, src, ws, source_label, None)
+}
+
+fn tree_into(
+    root: &FileNode,
+    src: &dyn FileSource,
+    ws: &mut Workspace,
+    source_label: &str,
+    lazy: Option<&Path>,
+) -> WsResult<ExtractStats> {
     let mut st = ExtractStats::default();
     let mut pending: Vec<Entry> = Vec::with_capacity(BATCH);
     let root_entry = entry_for(root, String::new(), src, source_label)?;
     pending.push(root_entry);
-    extract_children(root, "", src, ws, source_label, &mut st, &mut pending)?;
+    extract_children(root, "", src, ws, source_label, &mut st, &mut pending, lazy)?;
     flush(ws, &mut pending)?;
     Ok(st)
 }
@@ -194,6 +231,7 @@ fn extract_children(
     label: &str,
     st: &mut ExtractStats,
     pending: &mut Vec<Entry>,
+    lazy: Option<&Path>,
 ) -> WsResult<()> {
     for c in &dir.children {
         let rel = if prefix.is_empty() { c.name.clone() } else { format!("{prefix}/{}", c.name) };
@@ -205,11 +243,17 @@ fn extract_children(
                 st.dirs += 1;
             }
             Kind::File => {
-                let mut w = BufWriter::with_capacity(1 << 20, std::fs::File::create(&host)?);
-                let n = src.read_to(c.id, &mut w)?;
-                w.flush()?;
                 st.files += 1;
-                st.bytes += n;
+                match lazy {
+                    Some(img) if cfg!(unix) && c.size >= crate::LINK_MIN && crate::lazy::head_is_binary(src, c.id) => {
+                        crate::lazy::write_stub(&host, img, c.id, c.size)?;
+                    }
+                    _ => {
+                        let mut w = BufWriter::with_capacity(1 << 20, std::fs::File::create(&host)?);
+                        st.bytes += src.read_to(c.id, &mut w)?;
+                        w.flush()?;
+                    }
+                }
             }
             Kind::Symlink => {
                 std::fs::write(&host, b"")?;
@@ -226,7 +270,7 @@ fn extract_children(
             flush(ws, pending)?;
         }
         if is_dir {
-            extract_children(c, &rel, src, ws, label, st, pending)?;
+            extract_children(c, &rel, src, ws, label, st, pending, lazy)?;
         }
     }
     Ok(())

@@ -125,6 +125,7 @@ fn zip(io: &mut Io, args: &[String]) -> R<i32> {
                 w.add_directory(name, opts).map_err(|e| ze(name, e))?;
             } else {
                 w.start_file(name, opts).map_err(|e| ze(name, e))?;
+                tgzx_workspace::readable(p).map_err(|e| ze(name, e))?;
                 let mut f = fs::File::open(p).map_err(|e| ze(name, e))?;
                 std::io::copy(&mut f, w).map_err(|e| ze(name, e))?;
             }
@@ -135,6 +136,7 @@ fn zip(io: &mut Io, args: &[String]) -> R<i32> {
         };
         let mut log = Vec::new();
         if zpath.exists() {
+            tgzx_workspace::readable(&zpath).map_err(|e| ze(zarg, e))?;
             let f = fs::File::open(&zpath).map_err(|e| ze(zarg, e))?;
             let mut a = ZipArchive::new(f).map_err(|e| ze(zarg, e))?;
             for i in 0..a.len() {
@@ -171,6 +173,7 @@ fn unzip(io: &mut Io, args: &[String]) -> R<i32> {
     let zpath = io.host(zarg)?.ok_or_else(|| fail(format!("{zarg}: not a file")))?;
     let dest_arg = o.val('d').unwrap_or(".");
     let dest = io.host_w(dest_arg)?.ok_or_else(|| fail(format!("{dest_arg}: not a dir")))?;
+    tgzx_workspace::readable(&zpath).map_err(|e| ze(zarg, e))?;
     let f = fs::File::open(&zpath).map_err(|e| ze(zarg, e))?;
     let mut a = ZipArchive::new(f).map_err(|e| ze(zarg, e))?;
     fs::create_dir_all(&dest).map_err(|e| ze(dest_arg, e))?;
@@ -276,6 +279,7 @@ fn zipalign(io: &mut Io, args: &[String]) -> R<i32> {
     let align: u16 = o.ops[0].parse().ok().filter(|&a: &u16| a > 0).ok_or_else(|| usage("invalid alignment"))?;
     let in_arg = &o.ops[1];
     let inp = io.host(in_arg)?.ok_or_else(|| fail(format!("{in_arg}: not a file")))?;
+    tgzx_workspace::readable(&inp).map_err(|e| ze(in_arg, e))?;
     let f = fs::File::open(&inp).map_err(|e| ze(in_arg, e))?;
     let mut a = ZipArchive::new(f).map_err(|e| ze(in_arg, e))?;
     let want = |name: &str| if o.has('p') && name.ends_with(".so") { 4096 } else { u64::from(align) };

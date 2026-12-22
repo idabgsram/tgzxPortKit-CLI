@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use tgzx_fs::bootimg::BootImage;
 use tgzx_fs::cpio::{mtk_split, read_ramdisk};
-use tgzx_workspace::{copy_into, extract_image, ramdisk_to_workspace, Kind, Workspace};
+use tgzx_workspace::{copy_into, extract_image_lazy, ramdisk_to_workspace, Kind, Workspace};
 
 use crate::config::is_true;
 use crate::{io, Inputs, PError, PResult, Recipe};
@@ -48,7 +48,7 @@ fn fresh(dir: &Path) -> PResult<()> {
 fn extract(img: &Path, dir: &Path, label: &str) -> PResult<()> {
     fresh(dir)?;
     let mut ws = Workspace::create(dir)?;
-    extract_image(img, &mut ws, label)?;
+    extract_image_lazy(img, &mut ws, label)?;
     Ok(())
 }
 

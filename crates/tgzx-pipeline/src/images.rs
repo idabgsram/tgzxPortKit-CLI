@@ -140,7 +140,7 @@ pub fn content_size(tree: &Path) -> PResult<u64> {
     for ent in io(tree, std::fs::read_dir(tree))? {
         let ent = io(tree, ent)?;
         let m = io(&ent.path(), ent.metadata())?;
-        n += if m.is_dir() { content_size(&ent.path())? } else { m.len() };
+        n += if m.is_dir() { content_size(&ent.path())? } else { io(&ent.path(), tgzx_workspace::content_len(&ent.path()))? };
     }
     Ok(n)
 }

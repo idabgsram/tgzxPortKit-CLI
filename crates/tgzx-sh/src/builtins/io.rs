@@ -74,7 +74,10 @@ impl Io<'_, '_> {
         }
         match self.host(arg)? {
             None => Ok(Vec::new()),
-            Some(p) => std::fs::read(&p).map_err(|e| fail(format!("{arg}: {}", e.kind()))),
+            Some(p) => {
+                tgzx_workspace::readable(&p).map_err(|e| fail(format!("{arg}: {e}")))?;
+                std::fs::read(&p).map_err(|e| fail(format!("{arg}: {}", e.kind())))
+            }
         }
     }
 

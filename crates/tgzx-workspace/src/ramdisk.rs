@@ -106,7 +106,7 @@ pub fn workspace_to_cpio(ws: &Workspace) -> WsResult<Vec<CpioEntry>> {
             continue;
         }
         let data = match e.kind {
-            Kind::File => std::fs::read(ws.host_path(&e.path)?)?,
+            Kind::File => crate::lazy::content(&ws.host_path(&e.path)?)?,
             Kind::Symlink => e
                 .target
                 .clone()

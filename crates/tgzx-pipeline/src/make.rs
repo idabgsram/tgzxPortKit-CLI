@@ -92,6 +92,13 @@ pub fn make(o: &MakeOptions, progress: &mut dyn FnMut(&str)) -> PResult<MakeRepo
     }
 
     if reodex != Mode::Off {
+        // dex2oat reads the workspaces' files directly: give every lazy file its content
+        for ent in io(&build, std::fs::read_dir(&build))? {
+            let tree = Layout::tree(&io(&build, ent)?.path());
+            if tree.is_dir() {
+                io(&tree, tgzx_workspace::materialize_tree(&tree))?;
+            }
+        }
         let ro = ReodexOptions { mode: reodex, work: build.join("reodex"), logs: logs.clone() };
         let rr = crate::reodex::run(&r, &inp, &l, &ro, progress)?;
         progress(&rr.summary());

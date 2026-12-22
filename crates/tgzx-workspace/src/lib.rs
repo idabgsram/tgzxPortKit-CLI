@@ -8,14 +8,16 @@ mod build;
 mod copy;
 mod db;
 mod extract;
+mod lazy;
 mod ramdisk;
 
 pub use build::{build_erofs, build_ext4};
 pub use copy::{copy_into, copy_private, release, unshare, LINK_MIN};
+pub use lazy::{content_len, materialize_tree, readable};
 pub use ramdisk::{ramdisk_to_workspace, workspace_to_cpio};
 
 
-pub use extract::{extract_image, extract_image_checked, extract_tree, host_is_case_insensitive, host_name_problems, ExtractStats};
+pub use extract::{extract_image, extract_image_checked, extract_image_lazy, extract_tree, host_is_case_insensitive, host_name_problems, ExtractStats};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;

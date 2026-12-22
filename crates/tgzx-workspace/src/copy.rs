@@ -45,6 +45,9 @@ fn is_binary(p: &Path) -> std::io::Result<bool> {
 /// no meaning (meta.db has the mode), so the read-only bit is free to use.
 pub(crate) fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
     release(to)?;
+    if let Some(s) = crate::lazy::stub(from)? {
+        return crate::lazy::write_stub(to, &s.image, s.id, s.size);
+    }
     if std::fs::metadata(from)?.len() >= LINK_MIN && is_binary(from)? {
         let was_ro = std::fs::metadata(from)?.permissions().readonly();
         if set_readonly(from, true).is_ok() {
@@ -64,6 +67,10 @@ pub(crate) fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
 /// is private and writable even when `from` is a shared (read-only) file.
 pub fn copy_private(from: &Path, to: &Path) -> std::io::Result<()> {
     release(to)?;
+    if let Some(s) = crate::lazy::stub(from)? {
+        // a lazy file stays lazy: its copy names the same content in the image
+        return crate::lazy::write_stub(to, &s.image, s.id, s.size);
+    }
     std::fs::copy(from, to)?;
     set_readonly(to, false)
 }
@@ -77,6 +84,9 @@ fn shared(p: &Path) -> bool {
 pub fn unshare(p: &Path) -> std::io::Result<()> {
     if !shared(p) {
         return Ok(());
+    }
+    if crate::lazy::stub(p)?.is_some() {
+        return crate::lazy::readable(p);
     }
     let mut name = std::ffi::OsString::from(".tgzx-unshare.");
     name.push(p.file_name().unwrap_or_default());

@@ -184,7 +184,7 @@ impl builtins::Builtin<Ext> for Cat {
                     continue;
                 }
             };
-            match std::fs::File::open(&host) {
+            match tgzx_workspace::readable(&host).and_then(|()| std::fs::File::open(&host)) {
                 Ok(mut fh) => {
                     std::io::copy(&mut fh, &mut out)?;
                 }
