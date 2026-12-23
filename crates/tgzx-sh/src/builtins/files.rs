@@ -741,6 +741,32 @@ fn ln(op: &mut Op, args: &[String]) -> R<()> {
     Ok(())
 }
 
+/// `readlink FILE...` prints each symlink's target; `-f` prints the absolute path with
+/// `.` and `..` applied (links on the way are not followed).
+fn readlink(op: &mut Op, args: &[String]) -> R<()> {
+    let p = parse(args, "fn", &["--canonicalize", "--no-newline"], &[])?;
+    if p.ops.is_empty() {
+        return Err("missing operand".into());
+    }
+    let full = p.has("-f") || p.has("--canonicalize");
+    let nl = if p.has("-n") || p.has("--no-newline") { "" } else { "\n" };
+    for a in &p.ops {
+        if full {
+            let abs = crate::paths::normalize(&op.cwd.join(a));
+            let _ = write!(op.out, "{}{nl}", abs.display());
+            continue;
+        }
+        let l = op.loc(a)?;
+        match op.stat(&l)? {
+            Some(Node { kind: Kind::Symlink, target: Some(t), .. }) => {
+                let _ = write!(op.out, "{t}{nl}");
+            }
+            _ => op.errors.push(format!("{a}: not a symbolic link")),
+        }
+    }
+    Ok(())
+}
+
 fn now() -> u32 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1272,6 +1298,7 @@ file_builtin!(Mkdir, "make directories (meta.db aware)", mkdir);
 file_builtin!(Mv, "move files (meta.db aware)", mv);
 file_builtin!(Ln, "make symbolic links (meta.db aware)", ln);
 file_builtin!(Touch, "create files or update times (meta.db aware)", touch);
+file_builtin!(Readlink, "print symbolic link targets (meta.db aware)", readlink);
 file_builtin!(Rsync, "copy file content, keeping the destination's metadata", rsync);
 file_builtin!(Chmod, "change mode (meta.db)", chmod);
 file_builtin!(Chown, "change owner (meta.db)", chown);
@@ -1286,6 +1313,7 @@ pub(crate) fn register(m: &mut HashMap<String, Registration<Ext>>) {
     m.insert("mv".into(), Registration::of::<Mv>());
     m.insert("ln".into(), Registration::of::<Ln>());
     m.insert("touch".into(), Registration::of::<Touch>());
+    m.insert("readlink".into(), Registration::of::<Readlink>());
     m.insert("rsync".into(), Registration::of::<Rsync>());
     m.insert("chmod".into(), Registration::of::<Chmod>());
     m.insert("chown".into(), Registration::of::<Chown>());

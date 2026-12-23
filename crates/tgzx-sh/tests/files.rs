@@ -469,3 +469,18 @@ fn sibling_aliases_reach_other_workspaces() {
     assert_eq!(fs::read_to_string(t.ws[1].join("tree/etc/new")).unwrap(), "y\n");
     assert_eq!(fs::read_to_string(t.ws[0].join("apktool/f")).unwrap(), "x\n");
 }
+
+#[test]
+fn readlink_prints_link_targets() {
+    let t = setup(1);
+    add(&t, 0, ent("bin", Kind::Dir, 0o755, 0, 2000, VND), b"");
+    add(&t, 0, link("bin/ps", "toybox", 0o777), b"");
+    add(&t, 0, ent("bin/plain", Kind::File, 0o644, 0, 0, VND), b"x");
+    let r = run(&t, "ln -s $(readlink $1/bin/ps) $1/bin/copy\nln -s $(readlink -f $1/bin/../bin/ps) $1/bin/abs\n");
+    ok(&r);
+    assert_eq!(get(&t, 0, "bin/copy").target.as_deref(), Some("toybox"));
+    let abs = get(&t, 0, "bin/abs").target.unwrap();
+    assert!(abs.starts_with('/') && abs.ends_with("/bin/ps") && !abs.contains(".."), "{abs}");
+    let r = run(&t, "readlink $1/bin/plain\n");
+    assert_eq!(r.warnings.len(), 1, "not a symlink must fail");
+}
