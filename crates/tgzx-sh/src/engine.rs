@@ -184,6 +184,7 @@ pub fn run_script(script: &Path, args: &[String], opts: &RunOptions) -> Result<R
     let script_dir = script.parent().map(Path::to_path_buf).unwrap_or_default();
     std::fs::create_dir_all(&opts.scratch).map_err(|e| ShError::Io(opts.scratch.clone(), e))?;
     let bin_dir = std::path::absolute(opts.scratch.join(".tgzx-bin")).map_err(|e| ShError::Io(opts.scratch.clone(), e))?;
+    let bin_dir = crate::paths::normalize(&bin_dir);
     std::fs::create_dir_all(&bin_dir).map_err(|e| ShError::Io(bin_dir.clone(), e))?;
     let host_java = find_on_path(std::env::var_os("PATH"), &["java", "java.exe"]);
     if host_java.is_some() {
@@ -289,8 +290,8 @@ pub(crate) fn run_file(
             .rc(brush_core::RcLoadBehavior::Skip)
             .builtins(crate::builtins::table())
             .working_dir(cwd)
-            .shell_name(file.to_string())
-            .shell_args(args)
+            .shell_name(crate::paths::for_script(&file))
+            .shell_args(args.iter().map(|a| crate::paths::for_script(a)).collect::<Vec<_>>())
             .maybe_fds(fds);
         for (k, v) in &env {
             let mut var = ShellVariable::new(v.as_str());

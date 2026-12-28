@@ -240,7 +240,7 @@ pub fn search_dirs(extra: &[PathBuf]) -> Result<Vec<PathBuf>> {
             if !d.is_dir() {
                 bail!("--tools {}: not a directory", d.display());
             }
-            let d = std::fs::canonicalize(&d).unwrap_or(d);
+            let d = tgzx_sh::paths::canonicalize(&d).unwrap_or(d);
             if !dirs.contains(&d) {
                 dirs.push(d);
             }
@@ -354,7 +354,7 @@ pub fn default_resources(p: Option<PathBuf>) -> PathBuf {
     let r = p
         .or_else(|| std::env::var_os("TGZX_RESOURCES").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("resources"));
-    std::fs::canonicalize(&r).unwrap_or(r)
+    tgzx_sh::paths::canonicalize(&r).unwrap_or(r)
 }
 
 // ---------------------------------------------------------------- recipe scanning
@@ -699,7 +699,10 @@ pub fn ensure_for_build(resources: &Path, rom: &str, device: &str, dirs: &[PathB
         if locate(t, dirs).is_some() {
             continue;
         }
-        let rel = |p: &PathBuf| p.strip_prefix(resources).unwrap_or(p).display().to_string();
+        let rel = |p: &PathBuf| {
+            let p = p.strip_prefix(resources).unwrap_or(p).display().to_string();
+            if cfg!(windows) { p.replace('\\', "/") } else { p }
+        };
         let more = if by.len() > 1 {
             format!(" and {} more", by.len() - 1)
         } else {
@@ -760,6 +763,8 @@ fn open(src: &Source) -> Result<(Box<dyn Read>, Option<u64>)> {
         }
         Source::Url(u) => {
             if let Some(p) = u.strip_prefix("file://") {
+                // file:///C:/x on Windows
+                let p = if cfg!(windows) { p.trim_start_matches('/') } else { p };
                 return open(&Source::File(PathBuf::from(p)));
             }
             let loopback = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]

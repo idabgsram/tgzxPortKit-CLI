@@ -2,7 +2,8 @@
 //! made of hard links to the build workspaces: dex2oat runs under qemu with this directory
 //! as its root (`qemu -L`), so device paths in its arguments resolve to the ROM's files.
 //! Symlinks of the workspaces (only stored in meta.db) become real symlinks here, with
-//! absolute targets turned into relative ones that stay inside the sysroot.
+//! absolute targets turned into relative ones that stay inside the sysroot. Windows lets only
+//! administrators make symlinks: there they stay in [`Sysroot::links`] and are followed here.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -28,6 +29,8 @@ pub struct Mount {
 pub struct Sysroot {
     pub root: PathBuf,
     pub mounts: Vec<Mount>,
+    /// Device path of each symlink that is not on disk (Windows) -> its target.
+    links: BTreeMap<String, String>,
 }
 
 /// `rel` relative to `from` (both below the same root; `rel` given as root-relative).
@@ -91,12 +94,63 @@ impl Sysroot {
             io(root, std::fs::remove_dir_all(root))?;
         }
         io(root, std::fs::create_dir_all(root))?;
-        let root = io(root, std::fs::canonicalize(root))?;
-        Ok(Sysroot { root, mounts: Vec::new() })
+        let root = io(root, tgzx_sh::paths::canonicalize(root))?;
+        Ok(Sysroot { root, mounts: Vec::new(), links: BTreeMap::new() })
     }
 
-    /// Host path of a device path (not resolved).
+    /// Host path to read a device path at.
     pub fn host(&self, dev: &str) -> PathBuf {
+        if self.links.is_empty() {
+            self.host_itself(dev)
+        } else {
+            self.host_itself(&self.follow(dev))
+        }
+    }
+
+    /// `dev` with the symlinks of `links` followed.
+    fn follow(&self, dev: &str) -> String {
+        let split = |p: &str| p.split('/').rev().filter(|c| !c.is_empty() && *c != ".").map(String::from).collect::<Vec<_>>();
+        let mut todo = split(dev);
+        let mut out = String::new();
+        let mut left = 40; // like the kernel's limit
+        while let Some(c) = todo.pop() {
+            let parent = out.len();
+            if c == ".." {
+                out.truncate(out.rfind('/').unwrap_or(0));
+                continue;
+            }
+            out.push('/');
+            out.push_str(&c);
+            if let Some(t) = self.links.get(&out) {
+                if left == 0 {
+                    return dev.to_string();
+                }
+                left -= 1;
+                out.truncate(if t.starts_with('/') { 0 } else { parent });
+                todo.extend(split(t));
+            }
+        }
+        if out.is_empty() {
+            out.push('/');
+        }
+        out
+    }
+
+    /// Names in a device directory, sorted.
+    pub fn list(&self, dev: &str) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(self.host(dev))
+            .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        if !self.links.is_empty() {
+            let dir = format!("{}/", self.follow(dev).trim_end_matches('/'));
+            v.extend(self.links.keys().filter_map(|k| k.strip_prefix(&dir)).filter(|n| !n.contains('/')).map(String::from));
+        }
+        v.sort();
+        v
+    }
+
+    /// Host path of the device path itself (a symlink is not followed).
+    pub fn host_itself(&self, dev: &str) -> PathBuf {
         let mut p = self.root.clone();
         for c in dev.split('/').filter(|c| !c.is_empty()) {
             p.push(c);
@@ -115,11 +169,14 @@ impl Sysroot {
 
     /// Device path with every symlink resolved; a missing tail is kept as given.
     pub fn canonical(&self, dev: &str) -> String {
+        if !self.links.is_empty() {
+            return self.follow(dev);
+        }
         let mut parts: Vec<&str> = dev.split('/').filter(|c| !c.is_empty()).collect();
         let mut tail: Vec<&str> = Vec::new();
         while !parts.is_empty() {
             let h = self.host(&parts.join("/"));
-            if let Ok(c) = std::fs::canonicalize(&h) {
+            if let Ok(c) = tgzx_sh::paths::canonicalize(&h) {
                 if let Ok(rel) = c.strip_prefix(&self.root) {
                     let mut s = String::from("/");
                     s.push_str(&rel.to_string_lossy().replace('\\', "/"));
@@ -169,7 +226,8 @@ impl Sysroot {
     /// already at `at` is replaced unless it is a directory (a mount point).
     pub fn add_workspace(&mut self, ws_dir: &Path, at: &str) -> PResult<usize> {
         let ws = Workspace::open(ws_dir)?;
-        let dest = self.host(at);
+        let dest = self.host_itself(at);
+        self.links.remove(at);
         if std::fs::symlink_metadata(&dest).is_ok_and(|m| !m.is_dir()) {
             io(&dest, std::fs::remove_file(&dest))?;
         }
@@ -193,7 +251,11 @@ impl Sysroot {
                 }
                 Kind::Symlink => {
                     if let Some(t) = &e.target {
-                        link_in_root(&self.root, &host, t)?;
+                        if cfg!(windows) {
+                            self.links.insert(format!("{}/{}", at.trim_end_matches('/'), e.path), t.clone());
+                        } else {
+                            link_in_root(&self.root, &host, t)?;
+                        }
                     }
                 }
                 _ => {}
@@ -444,8 +506,14 @@ mod tests {
         assert_eq!(s.canonical("/system/framework/oat/arm64/new.odex"), "/system/framework/oat/arm64/new.odex");
         assert!(s.is_file("/system_ext/framework/x.jar"), "the partition replaces the root symlink");
         // a dangling link to an APEX not mounted yet still points inside the sysroot
-        let l = std::fs::read_link(s.host("/system/bin/linker64")).unwrap();
-        assert_eq!(l, PathBuf::from("../../apex/com.android.runtime/bin/linker64"));
+        #[cfg(unix)]
+        {
+            let l = std::fs::read_link(s.host("/system/bin/linker64")).unwrap();
+            assert_eq!(l, PathBuf::from("../../apex/com.android.runtime/bin/linker64"));
+        }
+        #[cfg(windows)]
+        assert_eq!(s.canonical("/system/bin/linker64"), "/apex/com.android.runtime/bin/linker64");
+        assert_eq!(s.list("/system/framework/arm64"), ["boot.vdex"]);
         let (m, rel) = s.locate("/system_ext/framework/x.jar").unwrap();
         assert_eq!((m.dev.as_str(), rel.as_str()), ("/system_ext", "framework/x.jar"));
         let (m, rel) = s.locate("/system/framework/boot.vdex").unwrap();

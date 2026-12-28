@@ -36,7 +36,8 @@ pub fn check_vintf(l: &Layout, parts: &[String]) -> PResult<usize> {
             for f in files {
                 let text = io(&f, std::fs::read_to_string(&f))?;
                 if let Err(e) = roxmltree::Document::parse(&text) {
-                    return Err(PError::Config(format!("{p}: {}: not well-formed XML: {e}", f.strip_prefix(&t).unwrap_or(&f).display())));
+                    let rel: Vec<_> = f.strip_prefix(&t).unwrap_or(&f).iter().map(|c| c.to_string_lossy()).collect();
+                    return Err(PError::Config(format!("{p}: {}: not well-formed XML: {e}", rel.join("/"))));
                 }
                 n += 1;
             }

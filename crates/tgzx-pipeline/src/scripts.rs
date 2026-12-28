@@ -96,7 +96,9 @@ pub fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn junction(target: &Path, link: &Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
-    let (target, link) = (std::path::absolute(target)?, std::path::absolute(link)?);
+    // a junction needs a full path; like a symlink's, a relative target starts at the link
+    let link = std::path::absolute(link)?;
+    let target = std::path::absolute(link.parent().unwrap_or(&link).join(target))?;
     let out = std::process::Command::new("cmd")
         .raw_arg(format!("/C mklink /J \"{}\" \"{}\"", link.display(), target.display()))
         .output()?;
@@ -117,6 +119,9 @@ mod tests {
         std::fs::write(dir.join("f"), "x").unwrap();
         super::junction(&dir, &link).unwrap();
         assert_eq!(std::fs::read(link.join("f")).unwrap(), b"x");
+        let near = t.path().join("near");
+        super::junction(std::path::Path::new("a dir"), &near).unwrap();
+        assert_eq!(std::fs::read(near.join("f")).unwrap(), b"x");
         // removing the link leaves the target alone
         std::fs::remove_dir(&link).unwrap();
         assert!(dir.join("f").exists());

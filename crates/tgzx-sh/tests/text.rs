@@ -251,7 +251,7 @@ fn ls_lists_like_gnu() {
     let d = tree.join("d");
     assert_eq!(
         t.read("out"),
-        format!("{}:\na\n\n{}:\nb\nc\n", d.join("smali").display(), d.join("smali_classes2").display())
+        format!("{0}/smali:\na\n\n{0}/smali_classes2:\nb\nc\n", tgzx_sh::paths::for_script(&d.to_string_lossy()))
     );
     assert_eq!(t.read("one"), "a\n");
 }

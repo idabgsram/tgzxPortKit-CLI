@@ -42,8 +42,7 @@ pub fn default_tbp_key_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("TGZX_TBP_KEY") {
         return Some(PathBuf::from(p));
     }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".config/tgzx/tbp.key"))
+    Some(std::env::home_dir()?.join(".config/tgzx/tbp.key"))
 }
 
 /// Creates a random key at `path` (dir 0700, file 0600). Refuses to replace an existing

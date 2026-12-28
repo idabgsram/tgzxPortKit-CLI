@@ -96,10 +96,7 @@ impl IsaImages {
 }
 
 fn list_dir(s: &Sysroot, dev: &str) -> Vec<String> {
-    let Ok(rd) = std::fs::read_dir(s.host(dev)) else { return Vec::new() };
-    let mut v: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    v.sort();
-    v
+    s.list(dev)
 }
 
 /// ISAs with a boot image under /system/framework.

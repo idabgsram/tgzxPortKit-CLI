@@ -753,7 +753,7 @@ fn readlink(op: &mut Op, args: &[String]) -> R<()> {
     for a in &p.ops {
         if full {
             let abs = crate::paths::normalize(&op.cwd.join(a));
-            let _ = write!(op.out, "{}{nl}", abs.display());
+            let _ = write!(op.out, "{}{nl}", crate::paths::for_script(&abs.to_string_lossy()));
             continue;
         }
         let l = op.loc(a)?;

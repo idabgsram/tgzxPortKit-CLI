@@ -548,7 +548,7 @@ fn post_build_scripts_run_with_old_arguments() {
     let rep = finish(&r, &imgs, &out, &opts(t.path())).unwrap();
     assert_eq!(rep.scripts, 2);
     let src = std::fs::read_to_string(out.join("src.txt")).unwrap();
-    assert_eq!(src.trim(), format!("debug {}", r.source_dir.display()));
+    assert_eq!(src.trim(), format!("debug {}", tgzx_sh::paths::for_script(&r.source_dir.to_string_lossy())));
     let dev = std::fs::read_to_string(out.join("dev.txt")).unwrap();
     assert_eq!(dev.lines().collect::<Vec<_>>(), vec![src.trim(), "debug"], "source script runs first");
 }

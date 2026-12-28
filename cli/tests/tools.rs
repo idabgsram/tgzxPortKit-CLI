@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 fn tgzx(cache: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_tgzx"));
-    c.env("XDG_CACHE_HOME", cache).env_remove("TGZX_RESOURCES");
+    c.env("XDG_CACHE_HOME", cache).env("LOCALAPPDATA", cache).env_remove("TGZX_RESOURCES");
     c
 }
 
@@ -29,8 +29,13 @@ fn text(o: &Output) -> String {
     )
 }
 
+fn file_url(p: &Path) -> String {
+    let p = tgzx_sh::paths::for_script(&p.to_string_lossy());
+    format!("file://{}{p}", if p.starts_with('/') { "" } else { "/" })
+}
+
 fn tools_dir(cache: &Path) -> PathBuf {
-    cache.join("tgzx/tools")
+    cache.join("tgzx").join("tools")
 }
 
 /// Files left behind in the tools dir by a failed download.
@@ -67,7 +72,7 @@ fn fetch_from_file_url_then_check_reports_it() {
     std::fs::write(&src, &payload).unwrap();
     let m = manifest(
         t.path(),
-        &jar_tool(&format!("file://{}", src.display()), &sha256(&payload)),
+        &jar_tool(&file_url(&src), &sha256(&payload)),
     );
 
     let o = tgzx(&cache)
@@ -111,7 +116,7 @@ fn sha256_mismatch_rejects_and_leaves_nothing() {
     std::fs::write(&src, b"tampered").unwrap();
     let m = manifest(
         t.path(),
-        &jar_tool(&format!("file://{}", src.display()), &sha256(b"original")),
+        &jar_tool(&file_url(&src), &sha256(b"original")),
     );
 
     let o = tgzx(&cache)
@@ -284,8 +289,8 @@ fn archive_entries_outside_the_dir_are_refused() {
         t.path(),
         &format!(
             r#"{{"name":"kit","title":"Kit","version":"1","needed_by":"tests","files":["Kit/run.sh"],
-                "downloads":[{{"url":"file://{}","sha256":"{}","unpack":"tar.gz","strip_top_dir":true,"dest":"Kit"}}]}}"#,
-            src.display(),
+                "downloads":[{{"url":"{}","sha256":"{}","unpack":"tar.gz","strip_top_dir":true,"dest":"Kit"}}]}}"#,
+            file_url(&src),
             sha256(&body)
         ),
     );
@@ -445,12 +450,10 @@ fn make_merges_tools_dirs_and_cache() {
     // no firmware in this recipe, so the build itself stops later; the tool check passed
     assert!(!s.contains("tools needed by this build are missing"), "{s}");
     let view = work.join("tools/rom1_dev1_debug");
-    let mine = std::fs::canonicalize(&mine).unwrap();
-    assert_eq!(std::fs::read_link(view.join("AIK-Linux")).unwrap(), mine.join("AIK-Linux"));
-    assert_eq!(
-        std::fs::read_link(view.join("apkeditor")).unwrap(),
-        tools_dir(&cache).join("apkeditor")
-    );
+    let mine = tgzx_sh::paths::canonicalize(&mine).unwrap();
+    let real = |p: PathBuf| std::fs::canonicalize(p).unwrap();
+    assert_eq!(real(view.join("AIK-Linux")), real(mine.join("AIK-Linux")));
+    assert_eq!(real(view.join("apkeditor")), real(tools_dir(&cache).join("apkeditor")));
 }
 
 #[test]
@@ -470,7 +473,7 @@ fn check_shows_where_each_tool_was_found() {
         .unwrap();
     assert!(o.status.success(), "{}", text(&o));
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    let mine = std::fs::canonicalize(&mine).unwrap();
+    let mine = tgzx_sh::paths::canonicalize(&mine).unwrap();
     let cache_tools = tools_dir(&cache);
     assert_eq!(v["tools_dirs"], serde_json::json!([mine, cache_tools]));
     let tool = |n: &str| {

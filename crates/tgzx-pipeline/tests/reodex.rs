@@ -309,6 +309,10 @@ fn reodex_without_qemu_or_with_a_failing_dex2oat() {
     std::env::remove_var("TGZX_QEMU");
     let e = run(&fx.r, &fx.inp, &fx.l, &o, &mut |_| {}).unwrap_err();
     assert!(matches!(e, PError::Reodex(_)), "{e}");
+    if !cfg!(target_os = "linux") {
+        assert!(e.to_string().contains("needs Linux") && e.to_string().contains("DEVICE_REODEX=deodex"), "{e}");
+        return;
+    }
     assert!(e.to_string().contains("qemu-aarch64 not found") && e.to_string().contains("qemu-user-static"), "{e}");
 
     // a "qemu" that fails like dex2oat would: the error names the image and its log

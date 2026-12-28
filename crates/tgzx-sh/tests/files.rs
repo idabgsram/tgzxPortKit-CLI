@@ -483,7 +483,7 @@ fn readlink_prints_link_targets() {
     ok(&r);
     assert_eq!(get(&t, 0, "bin/copy").target.as_deref(), Some("toybox"));
     let abs = get(&t, 0, "bin/abs").target.unwrap();
-    assert!(abs.starts_with('/') && abs.ends_with("/bin/ps") && !abs.contains(".."), "{abs}");
+    assert!((abs.starts_with('/') || cfg!(windows)) && !abs.contains('\\') && abs.ends_with("/bin/ps") && !abs.contains(".."), "{abs}");
     let r = run(&t, "readlink $1/bin/plain\n");
     assert_eq!(r.warnings.len(), 1, "not a symlink must fail");
 }

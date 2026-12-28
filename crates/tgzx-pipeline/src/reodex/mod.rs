@@ -262,7 +262,7 @@ impl<'a> Installer<'a> {
         let Ok((key, rel)) = self.ws(&c) else { return Ok(false) };
         let ws = self.open.get_mut(&key).unwrap();
         let gone = if ws.get(&rel)?.is_some() { ws.delete_tree(&rel)? > 0 } else { false };
-        let sh = self.sys.host(&c);
+        let sh = self.sys.host_itself(&c);
         if std::fs::symlink_metadata(&sh).is_ok() {
             let _ = std::fs::remove_file(&sh);
         }
@@ -350,7 +350,7 @@ pub fn run(r: &Recipe, inp: &Inputs, l: &Layout, o: &ReodexOptions, progress: &m
         if added || (build.is_file(c) && !same_file(&src.host(c), &build.host(c))) {
             changed_apexes.insert(name.clone());
         }
-        if o.mode == Mode::Reodex {
+        if o.mode == Mode::Reodex && cfg!(target_os = "linux") {
             sysroot::mount_apex(&build, name, c, &scratch)?;
         }
     }
@@ -375,6 +375,9 @@ pub fn run(r: &Recipe, inp: &Inputs, l: &Layout, o: &ReodexOptions, progress: &m
     ));
     match o.mode {
         Mode::Deodex => deodex(&found, &work, &build, &mut rep)?,
+        Mode::Reodex if !cfg!(target_os = "linux") => {
+            return Err(PError::Reodex("rebuilding odex files runs the ROM's own dex2oat, which needs Linux; set DEVICE_REODEX=deodex to only remove the stale files".into()))
+        }
         Mode::Reodex => reodex(r, &found, &work, &build, o, &mut rep, progress)?,
         Mode::Off => {}
     }

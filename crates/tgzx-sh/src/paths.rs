@@ -1,6 +1,6 @@
 //! Maps the paths scripts use onto what a builtin may touch.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// Where a script path lands.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,7 +101,28 @@ fn absolute(p: &Path) -> PathBuf {
     normalize(&p)
 }
 
-/// Lexical normalization: drops `.`, applies `..` (never above the root).
+/// `std::fs::canonicalize` without the `\\?\` prefix it adds on Windows: behind that prefix
+/// `/` is no separator, so a script's `$1/etc` would not be found.
+pub fn canonicalize(p: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(p).map(|c| normalize(&c))
+}
+
+/// A path as scripts see it. On Windows, absolute paths get `/` separators, because scripts
+/// cut paths at `/` (`dirname "$0"`, `${1##*/}`).
+pub fn for_script(p: &str) -> String {
+    if cfg!(windows) && Path::new(p).is_absolute() {
+        let p = match p.strip_prefix(r"\\?\UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => p.strip_prefix(r"\\?\").unwrap_or(p).to_string(),
+        };
+        p.replace('\\', "/")
+    } else {
+        p.to_string()
+    }
+}
+
+/// Lexical normalization: drops `.`, applies `..` (never above the root) and turns Windows'
+/// `\\?\C:\` into `C:\`.
 pub fn normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
@@ -112,8 +133,29 @@ pub fn normalize(p: &Path) -> PathBuf {
                     out.pop();
                 }
             }
+            Component::Prefix(x) => match x.kind() {
+                Prefix::VerbatimDisk(d) => out.push(format!("{}:", d as char)),
+                Prefix::VerbatimUNC(host, share) => out.push(format!(r"\\{}\{}", host.to_string_lossy(), share.to_string_lossy())),
+                _ => out.push(x.as_os_str()),
+            },
             other => out.push(other.as_os_str()),
         }
     }
     out
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_paths() {
+        assert_eq!(normalize(Path::new(r"\\?\C:\a\.\b\..\c")), PathBuf::from(r"C:\a\c"));
+        assert_eq!(normalize(Path::new("C:/a/../b")), PathBuf::from(r"C:\b"));
+        assert_eq!(for_script(r"\\?\C:\a\b"), "C:/a/b");
+        assert_eq!(for_script(r"\\host\share\a"), "//host/share/a");
+        assert_eq!(for_script(r"s/\./x/"), r"s/\./x/");
+        let t = tempfile::tempdir().unwrap();
+        assert!(!canonicalize(t.path()).unwrap().to_string_lossy().starts_with(r"\\?\"));
+    }
 }

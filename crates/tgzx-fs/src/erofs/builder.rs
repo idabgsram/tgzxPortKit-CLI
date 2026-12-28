@@ -1227,11 +1227,12 @@ mod tests {
         (root, data, xattrs)
     }
 
-    fn build_test_image() -> (Vec<u8>, NamedTempFile) {
+    fn build_test_image() -> (Vec<u8>, tempfile::TempPath) {
         let (root, data, xattrs) = make_test_tree();
 
         let builder = ErofsBuilder::new();
-        let tmp = NamedTempFile::new().unwrap();
+        // closed: Windows does not replace a file that is open
+        let tmp = NamedTempFile::new().unwrap().into_temp_path();
         let read_file = |id: u64| -> FsResult<Vec<u8>> {
             Ok(data.get(&id).cloned().unwrap_or_default())
         };
@@ -1239,8 +1240,8 @@ mod tests {
             Ok(xattrs.get(&id).cloned().unwrap_or_default())
         };
 
-        builder.build_from_tree(&root, read_file, read_xattrs, tmp.path()).unwrap();
-        let image_data = std::fs::read(tmp.path()).unwrap();
+        builder.build_from_tree(&root, read_file, read_xattrs, &tmp).unwrap();
+        let image_data = std::fs::read(&tmp).unwrap();
         (image_data, tmp)
     }
 
@@ -1272,7 +1273,7 @@ mod tests {
         let root_inode = Inode::parse(&image, root_nid, &sb).unwrap();
 
         // Read root directory data
-        let img = crate::erofs::ErofsImage::open(_tmp.path()).unwrap();
+        let img = crate::erofs::ErofsImage::open(&_tmp).unwrap();
         let dir_data = img.read_file(root_nid).unwrap();
         let entries = parse_dir_entries(&dir_data, sb.block_size, root_inode.size).unwrap();
 
@@ -1287,7 +1288,7 @@ mod tests {
     fn test_small_file_inline() {
         let (image, _tmp) = build_test_image();
         let sb = Superblock::parse(&image).unwrap();
-        let img = crate::erofs::ErofsImage::open(_tmp.path()).unwrap();
+        let img = crate::erofs::ErofsImage::open(&_tmp).unwrap();
 
         let root_nid = sb.root_nid as u64;
         let root_inode = Inode::parse(&image, root_nid, &sb).unwrap();
@@ -1308,7 +1309,7 @@ mod tests {
     fn test_large_file_plain() {
         let (image, _tmp) = build_test_image();
         let sb = Superblock::parse(&image).unwrap();
-        let img = crate::erofs::ErofsImage::open(_tmp.path()).unwrap();
+        let img = crate::erofs::ErofsImage::open(&_tmp).unwrap();
 
         let root_nid = sb.root_nid as u64;
         let root_inode = Inode::parse(&image, root_nid, &sb).unwrap();
@@ -1328,7 +1329,7 @@ mod tests {
     #[test]
     fn test_symlink_target() {
         let (_image, _tmp) = build_test_image();
-        let img = crate::erofs::ErofsImage::open(_tmp.path()).unwrap();
+        let img = crate::erofs::ErofsImage::open(&_tmp).unwrap();
         let sb = &img.superblock;
 
         let root_nid = sb.root_nid as u64;
@@ -1349,7 +1350,7 @@ mod tests {
     fn test_xattr_selinux() {
         let (image, _tmp) = build_test_image();
         let sb = Superblock::parse(&image).unwrap();
-        let img = crate::erofs::ErofsImage::open(_tmp.path()).unwrap();
+        let img = crate::erofs::ErofsImage::open(&_tmp).unwrap();
 
         // Navigate to /sub/xattr_file.txt
         let root_nid = sb.root_nid as u64;
@@ -1381,7 +1382,7 @@ mod tests {
     fn test_subdirectory_traversal() {
         let (image, _tmp) = build_test_image();
         let _sb = Superblock::parse(&image).unwrap();
-        let img = crate::erofs::ErofsImage::open(_tmp.path()).unwrap();
+        let img = crate::erofs::ErofsImage::open(&_tmp).unwrap();
 
         // Build full tree with the reader
         let tree = img.build_tree().unwrap();
@@ -1421,7 +1422,7 @@ mod tests {
             "ibody size {} != expected {} (icount={})", ibody.len(), expected_ibody, icount);
     }
 
-    fn build_compressed_test_image() -> (Vec<u8>, NamedTempFile) {
+    fn build_compressed_test_image() -> (Vec<u8>, tempfile::TempPath) {
         let (root, data, xattrs) = make_test_tree();
 
         let builder = ErofsBuilder {
@@ -1429,7 +1430,8 @@ mod tests {
             timestamp: 1230768000,
             compress: true,
         };
-        let tmp = NamedTempFile::new().unwrap();
+        // closed: Windows does not replace a file that is open
+        let tmp = NamedTempFile::new().unwrap().into_temp_path();
         let read_file = |id: u64| -> FsResult<Vec<u8>> {
             Ok(data.get(&id).cloned().unwrap_or_default())
         };
@@ -1437,8 +1439,8 @@ mod tests {
             Ok(xattrs.get(&id).cloned().unwrap_or_default())
         };
 
-        builder.build_from_tree(&root, read_file, read_xattrs, tmp.path()).unwrap();
-        let image_data = std::fs::read(tmp.path()).unwrap();
+        builder.build_from_tree(&root, read_file, read_xattrs, &tmp).unwrap();
+        let image_data = std::fs::read(&tmp).unwrap();
         (image_data, tmp)
     }
 
@@ -1457,7 +1459,7 @@ mod tests {
     #[test]
     fn test_compressed_large_file_roundtrip() {
         let (_image, _tmp) = build_compressed_test_image();
-        let img = crate::erofs::ErofsImage::open(_tmp.path()).unwrap();
+        let img = crate::erofs::ErofsImage::open(&_tmp).unwrap();
         let sb = &img.superblock;
 
         // Navigate to large.bin via directory
@@ -1483,7 +1485,7 @@ mod tests {
     fn test_compressed_small_file_stays_inline() {
         let (image, _tmp) = build_compressed_test_image();
         let sb = Superblock::parse(&image).unwrap();
-        let img = crate::erofs::ErofsImage::open(_tmp.path()).unwrap();
+        let img = crate::erofs::ErofsImage::open(&_tmp).unwrap();
 
         let root_nid = sb.root_nid as u64;
         let root_inode = Inode::parse(&image, root_nid, &sb).unwrap();
@@ -1503,7 +1505,7 @@ mod tests {
     fn test_compressed_symlink_not_compressed() {
         let (image, _tmp) = build_compressed_test_image();
         let sb = Superblock::parse(&image).unwrap();
-        let img = crate::erofs::ErofsImage::open(_tmp.path()).unwrap();
+        let img = crate::erofs::ErofsImage::open(&_tmp).unwrap();
 
         let root_nid = sb.root_nid as u64;
         let root_inode = Inode::parse(&image, root_nid, &sb).unwrap();
@@ -1524,7 +1526,7 @@ mod tests {
     #[test]
     fn test_compressed_tree_roundtrip() {
         let (_image, _tmp) = build_compressed_test_image();
-        let img = crate::erofs::ErofsImage::open(_tmp.path()).unwrap();
+        let img = crate::erofs::ErofsImage::open(&_tmp).unwrap();
 
         let tree = img.build_tree().unwrap();
 
@@ -1549,7 +1551,7 @@ mod tests {
     fn test_compressed_xattr_preserved() {
         let (image, _tmp) = build_compressed_test_image();
         let sb = Superblock::parse(&image).unwrap();
-        let img = crate::erofs::ErofsImage::open(_tmp.path()).unwrap();
+        let img = crate::erofs::ErofsImage::open(&_tmp).unwrap();
 
         // Navigate to /sub/xattr_file.txt
         let root_nid = sb.root_nid as u64;

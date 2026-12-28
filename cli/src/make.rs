@@ -51,7 +51,7 @@ pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
     // before any work: a missing jar would otherwise only show up as a patch that did nothing
     crate::tools::ensure_for_build(&resources, &a.rom, &a.device, &dirs)?;
     std::fs::create_dir_all(&a.work)?;
-    let work = std::fs::canonicalize(&a.work)?;
+    let work = tgzx_sh::paths::canonicalize(&a.work)?;
     let build_type = a.build_type.to_lowercase();
     // recipe scripts take one $toolsDirectory: symlinks to each tool's first source dir
     let tools = work
@@ -62,7 +62,7 @@ pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
     let adb_keys = a.adb_keys.or_else(|| {
         std::env::var_os("TGZX_ADB_KEYS")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".android/adbkey.pub")).filter(|p| p.is_file()))
+            .or_else(|| std::env::home_dir().map(|h| h.join(".android/adbkey.pub")).filter(|p| p.is_file()))
     });
     let reodex = a.reodex.as_deref().map(tgzx_pipeline::reodex::Mode::parse).transpose()?;
     let o = MakeOptions {
