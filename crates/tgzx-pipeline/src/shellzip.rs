@@ -16,8 +16,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::config::list;
-use crate::release::{banner, zip_dir, FinishOptions};
+use crate::release::{zip_dir, FinishOptions};
 use crate::scripts::ordered;
+use crate::updater_text::UpdaterText;
 use crate::{io, PError, PResult, Recipe};
 
 /// Raw boot region: `disk:offset:size` (offset and size in bytes, decimal or 0x hex).
@@ -46,6 +47,7 @@ pub struct ShellScript {
     pub wipe: Vec<String>,
     /// Extra banner line (debug builds: marked as a test build).
     pub note: String,
+    pub text: UpdaterText,
 }
 
 fn num(v: &str) -> Option<u64> {
@@ -104,17 +106,6 @@ fn sq(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// The banner of the edify updaters, as shell `ui_print` lines.
-fn banner_sh() -> Vec<String> {
-    banner()
-        .iter()
-        .map(|l| {
-            let t = l.trim_start_matches("ui_print(\"").trim_end_matches("\");").replace("\\\"", "\"").replace("\\\\", "\\");
-            format!("ui_print {}", sq(&t))
-        })
-        .collect()
-}
-
 /// The shell `update-binary` (`update-binary <api> <outfd> <zip>`).
 pub fn shell_update_binary(s: &ShellScript) -> String {
     let mut v: Vec<String> = vec![
@@ -131,7 +122,7 @@ pub fn shell_update_binary(s: &ShellScript) -> String {
         "prop() { sed -n \"s/^$1=//p\" /system/build.prop 2>/dev/null | head -n 1; }".into(),
         "".into(),
     ];
-    v.extend(banner_sh());
+    v.extend(s.text.banner().iter().map(|l| format!("ui_print {}", sq(l))));
     v.push("rm -rf $TMP; mkdir -p $TMP || abort \"cannot create $TMP\"".into());
     if !s.hardware.is_empty() {
         v.push(format!(
@@ -247,10 +238,9 @@ pub fn shell_update_binary(s: &ShellScript) -> String {
     v.extend([
         "line".into(),
         "ui_print \"Flash done! Enjooy\"".into(),
-        "ui_print \"Take a time to visit t.me/tgzxupdates later :D\"".into(),
-        "cleanup".into(),
-        "exit 0".into(),
     ]);
+    v.extend(s.text.footer.iter().map(|l| format!("ui_print {}", sq(l))));
+    v.extend(["cleanup".into(), "exit 0".into()]);
     v.join("\n") + "\n"
 }
 
@@ -308,6 +298,7 @@ pub fn shell_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: 
         boot,
         wipe,
         note: if r.is_debug() { "TEST BUILD (debug), untested: not for daily use".into() } else { String::new() },
+        text: UpdaterText::load(r)?,
     };
     let meta = stage.join("META-INF/com/google/android");
     io(&meta, std::fs::create_dir_all(&meta))?;
@@ -336,6 +327,7 @@ mod tests {
             boot: Some(("boot.img".into(), boot_region("/dev/block/mmcblk0:0x988000:0x600000").unwrap(), 5638144, "cd".repeat(32))),
             wipe: vec!["data".into(), "cache".into()],
             note: "TEST BUILD".into(),
+            text: UpdaterText::default(),
         }
     }
 
@@ -373,6 +365,5 @@ mod tests {
     #[test]
     fn quoting() {
         assert_eq!(sq("it's"), "'it'\\''s'");
-        assert!(banner_sh().iter().all(|l| l.starts_with("ui_print '")));
     }
 }

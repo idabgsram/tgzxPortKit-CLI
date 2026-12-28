@@ -267,6 +267,7 @@ fn partition_map_sends_images_to_other_partitions() {
     assert!(!us.contains("by-name/system\""), "{us}");
 }
 
+#[cfg(unix)]
 #[test]
 fn flat_script_writes_raw_files_after_the_partitions() {
     let f = FlatScript {
@@ -279,6 +280,7 @@ fn flat_script_writes_raw_files_after_the_partitions() {
         parts: vec![("system".into(), "system".into())],
         new_data_suffix: "new.dat.br".into(),
         raw: vec![("boot.img".into(), "boot".into())],
+        ..Default::default()
     };
     let s = flat_updater_script(&f);
     let bi = s.find("block_image_update").unwrap();
@@ -288,6 +290,7 @@ fn flat_script_writes_raw_files_after_the_partitions() {
 }
 
 /// A fake `secilc` that records its arguments.
+#[cfg(unix)]
 fn fake_secilc(dir: &Path) -> PathBuf {
     let p = dir.join("secilc");
     write(&p, &format!("#!/bin/sh\necho \"$@\" > {}/args.txt\n", dir.display()));
@@ -296,6 +299,7 @@ fn fake_secilc(dir: &Path) -> PathBuf {
     p
 }
 
+#[cfg(unix)]
 #[test]
 fn selinux_check_reads_the_legacy_layout() {
     let t = tempfile::tempdir().unwrap();

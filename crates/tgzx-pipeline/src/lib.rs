@@ -11,6 +11,7 @@ pub mod scripts;
 pub mod shellzip;
 pub mod stage;
 pub mod tbp;
+pub mod updater_text;
 
 pub use recipe::{load, Inputs, Recipe};
 

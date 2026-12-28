@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{list, read_config};
 use crate::images::SUPER_RESERVE;
 use crate::scripts::{ordered, run_post_build};
+use crate::updater_text::{ui_print, UpdaterText};
 use crate::{io, PError, PResult, Recipe};
 
 /// Group every partition of a dynamic zip goes into.
@@ -604,30 +605,6 @@ pub fn op_list(parts: &[OtaPart], super_size: u64, slot: TargetSlot) -> String {
     v.join("\n")
 }
 
-/// The banner every updater script starts with, up to the model check.
-pub(crate) fn banner() -> Vec<String> {
-    [
-        "ui_print(\"================================\");",
-        "ui_print(\"\");",
-        "ui_print(\"  _________________  _  __\");",
-        "ui_print(\" /_  __/ ____/__  / | |/ /\");",
-        "ui_print(\"  / / / / __   / /  |   / \");",
-        "ui_print(\" / / / /_/ /  / /__/   |  \");",
-        "ui_print(\"/_/ /_____/  /____/_/|_|  \");",
-        "ui_print(\"                          \");",
-        "ui_print(\"\");",
-        "ui_print(\"================================\");",
-        "ui_print(\"WARNING: THIS ROM IS FREE\");",
-        "ui_print(\"NOT FOR SALE\");",
-        "ui_print(\"ASK REFUND IF YOU BUY THIS\");",
-        "ui_print(\"================================\");",
-        "ui_print(\"Checking Device Model...\");",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
-}
-
 /// The old engine's updater script: banner, model check, dynamic partition update, one
 /// block_image_update per partition, then `extras` (`(file, partition)`) written raw to the
 /// partition's by-name device (`block_by_name()`).
@@ -645,6 +622,7 @@ pub fn updater_script(
     new_data_suffix: &str,
     extras: &[(String, String)],
     slot: TargetSlot,
+    text: &UpdaterText,
 ) -> String {
     let conds: Vec<String> = models.iter().map(|m| format!("getprop(\"ro.product.model\") == \"{m}\"")).collect();
     let assert_line = format!(
@@ -652,7 +630,7 @@ pub fn updater_script(
         conds.join(" || "),
         models.join(",")
     );
-    let mut v = banner();
+    let mut v: Vec<String> = text.banner().iter().map(|l| ui_print(l)).collect();
     v.push(assert_line);
     if slot != TargetSlot::Auto {
         let sfx = slot.suffix();
@@ -692,7 +670,7 @@ pub fn updater_script(
     v.push("ui_print(\"================================\");".into());
     v.push("ui_print(\"Flash done! Enjooy\");".into());
     v.push("set_progress(1.000000);".into());
-    v.push("ui_print(\"Take a time to visit t.me/tgzxupdates later :D\");".into());
+    v.extend(text.footer.iter().map(|l| ui_print(l)));
     v.join("\n")
 }
 
@@ -717,6 +695,7 @@ pub struct FlatScript {
     pub new_data_suffix: String,
     /// `(file, target partition)` written raw (boot.img and recipe extras).
     pub raw: Vec<(String, String)>,
+    pub text: UpdaterText,
 }
 
 /// `DEVICE_FLAT_PARTITION_MAP` (`system:system2,boot:boot2`): the partition each image
@@ -738,7 +717,7 @@ pub fn flat_partition_map(r: &Recipe) -> PResult<BTreeMap<String, String>> {
 /// one block_image_update per partition image on `<block_dir>/<target>`, then the raw
 /// files. No dynamic partition metadata is touched.
 pub fn flat_updater_script(f: &FlatScript) -> String {
-    let mut v = banner();
+    let mut v: Vec<String> = f.text.banner().iter().map(|l| ui_print(l)).collect();
     let q = |x: &str| x.replace('\\', "\\\\").replace('"', "\\\"");
     if !f.devices.is_empty() {
         let conds: Vec<String> = f
@@ -786,7 +765,7 @@ pub fn flat_updater_script(f: &FlatScript) -> String {
     v.push("ui_print(\"================================\");".into());
     v.push("ui_print(\"Flash done! Enjooy\");".into());
     v.push("set_progress(1.000000);".into());
-    v.push("ui_print(\"Take a time to visit t.me/tgzxupdates later :D\");".into());
+    v.extend(f.text.footer.iter().map(|l| ui_print(l)));
     v.join("\n")
 }
 
@@ -1020,7 +999,7 @@ fn dynamic_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &F
         .map(|m| m.split(',').map(|x| x.trim().to_string()).collect())
         .unwrap_or_else(|| vec![String::new()]);
     let suffix = fmt.file_name("").trim_start_matches('.').to_string();
-    let script = updater_script(&models, &r.rom, &r.device, &o.date, &names, &suffix, &extras, slot);
+    let script = updater_script(&models, &r.rom, &r.device, &o.date, &names, &suffix, &extras, slot, &UpdaterText::load(r)?);
     let us = stage.join("META-INF/com/google/android/updater-script");
     io(&us, std::fs::create_dir_all(us.parent().unwrap()))?;
     io(&us, std::fs::write(&us, script))?;
@@ -1089,6 +1068,7 @@ fn flat_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &Fini
         parts: names.iter().map(|p| (p.clone(), target(p))).collect(),
         new_data_suffix: fmt.file_name("").trim_start_matches('.').to_string(),
         raw,
+        text: UpdaterText::load(r)?,
     };
     if f.devices.is_empty() && f.models.is_empty() {
         return Err(PError::Config("flat_zip needs DEVICE_ASSERT_DEVICE or DEVICE_ASSERT_MODEL".into()));

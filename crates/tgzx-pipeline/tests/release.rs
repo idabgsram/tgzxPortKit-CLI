@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use common::*;
+use tgzx_pipeline::updater_text::UpdaterText;
 use tgzx_pipeline::recipe::load;
 use tgzx_pipeline::release::{
     extract_tbp_key, finish, img2sdat, init_tbp_key, inject_tbp_key, key_fingerprint, op_list, read_tbp_key,
@@ -152,6 +153,7 @@ fn script(slot: TargetSlot) -> String {
         "new.dat.br",
         &[("boot.img".into(), "boot".into()), ("lk.img".into(), "lk_a".into())],
         slot,
+        &UpdaterText::default(),
     )
 }
 
@@ -418,6 +420,25 @@ fn zip_read(z: &Path, name: &str) -> Vec<u8> {
     let mut b = Vec::new();
     a.by_name(name).unwrap().read_to_end(&mut b).unwrap();
     b
+}
+
+#[test]
+fn release_updater_text_comes_from_the_recipe() {
+    let t = tempfile::tempdir().unwrap();
+    let (r, imgs, out) = release_fixture(t.path(), REL_DEV, "release");
+    // most specific first: ROM + device, ROM, device, every build
+    write(&r.resources.join("common/global/release/updater_text/header.txt"), "global");
+    write(&r.resources.join("common/global/release/updater_text/footer.txt"), "Visit \"example.org\"\nBye\n");
+    write(&r.device_dir.join("release/updater_text/header.txt"), "device");
+    write(&r.source_dir.join("release/updater_text/header.txt"), "MY \\ ROM\n");
+    write(&r.source_dir.join("release").join(&r.device).join("updater_text/notice.txt"), "");
+    finish(&r, &imgs, &out, &opts(t.path())).unwrap();
+    let s = String::from_utf8(zip_read(&out.join("rom_dev_release_ota.zip"), "META-INF/com/google/android/updater-script")).unwrap();
+    let rule = "ui_print(\"================================\");";
+    let head = format!("{rule}\nui_print(\"MY \\\\ ROM\");\n{rule}\nui_print(\"Checking Device Model...\");\n");
+    assert!(s.starts_with(&head), "{s}");
+    assert!(s.ends_with("ui_print(\"Visit \\\"example.org\\\"\");\nui_print(\"Bye\");"), "{s}");
+    assert!(!s.contains("NOT FOR SALE") && !s.contains("tgzxupdates"), "{s}");
 }
 
 #[test]
