@@ -37,6 +37,7 @@ macro_rules! raw_builtin {
 #[macro_use]
 mod io;
 mod archive;
+mod elf;
 mod files;
 mod grep;
 mod re;
@@ -44,6 +45,7 @@ mod sed;
 mod text;
 
 io_builtin!(Sed, "stream editor", sed::sed);
+io_builtin!(Patchelf, "add or list the libraries an ELF file needs", elf::patchelf);
 
 /// The builtin table: brush's bash set plus ours (ours win on name clashes).
 pub(crate) fn table() -> HashMap<String, Registration<Ext>> {
@@ -56,6 +58,7 @@ pub(crate) fn table() -> HashMap<String, Registration<Ext>> {
     text::register(&mut m);
     archive::register(&mut m);
     m.insert("sed".into(), Registration::of::<Sed>());
+    m.insert("patchelf".into(), Registration::of::<Patchelf>());
     m.insert("basename".into(), Registration::of::<Basename>());
     m
 }

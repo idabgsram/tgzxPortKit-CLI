@@ -376,13 +376,45 @@ tgzx sh --check resources/sources/myrom
 
 This reports syntax errors and commands the built-in shell does not have.
 
+### Making a program load one more library: `patchelf`
+
+Besides the usual commands (`cp`, `sed`, `grep`, `chmod`, ...), the built-in shell has a
+small `patchelf` for one job: adding a library to the list of libraries a program or
+library loads when it starts.
+
+```sh
+patchelf --add-needed libmyfix.so "$projectDir/bin/hw/some-service"   # add it, in front
+patchelf --print-needed "$projectDir/bin/hw/some-service"             # show the list
+```
+
+- The new library is put first in the list, so it is loaded before the others. If the
+  file already names the library, nothing is changed, so a script can run twice safely.
+- The file keeps its owner, permissions and SELinux label.
+- It works on 32-bit and 64-bit Android programs and libraries. A file that is not such
+  a program, or a static one (it loads no libraries at all), gives an error.
+- Only these two options exist. The syntax is the same as the `patchelf` tool for Linux,
+  so the same script line also works in a normal shell that has that tool.
+
+Why this is useful: an init service can load an extra library with
+`setenv LD_PRELOAD ...`, but Android ignores that line for most services once SELinux is
+enforcing. A library the program itself asks for is always loaded.
+
+To make a script work with an older `tgzx` too, ask first whether the command is there:
+
+```sh
+if command -v patchelf > /dev/null 2>&1; then
+    patchelf --add-needed libmyfix.so "$projectDir/bin/hw/some-service"
+fi
+```
+
 ## Image tools: `tgzx utils`
 
 Small tools for working with images by hand:
 
 | Command | What it does |
 | --- | --- |
-| `info` | shows what an image is (super, ext4, EROFS, payload; raw or sparse) |
+| `info` | shows what an image or firmware file is (super, ext4, EROFS, payload.bin, OTA zip, Sony `.sin`, LG `.kdz`/`.dz`; raw or sparse) and lists its partitions |
+| `extract` | takes the partition images out of a firmware file (see below) |
 | `lpunpack` | takes the partitions out of a super image |
 | `lpmake` | builds a super image (same options as AOSP `lpmake`) |
 | `simg2img` / `img2simg` | turns a sparse image into a raw one, and back |

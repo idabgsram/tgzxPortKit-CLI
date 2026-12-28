@@ -7,6 +7,7 @@
 
 mod builtins;
 mod check;
+pub mod elf;
 mod engine;
 pub mod paths;
 
