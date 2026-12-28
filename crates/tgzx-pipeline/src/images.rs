@@ -66,7 +66,8 @@ pub fn vendor_policy_version(l: &Layout) -> Option<String> {
 /// `secilc` the check is skipped and a warning returned. The platform policy is read from
 /// `system/etc/selinux` (system-as-root image) or `etc/selinux` (legacy system image);
 /// a partition's own policy is `<p>_sepolicy.cil`, or `nonplat_sepolicy.cil` for an 8.x
-/// vendor.
+/// vendor. Copied (`SOURCE_COPY_IMAGE`) and created (`SOURCE_CREATE_IMAGE`) partitions add
+/// their policy and their mapping file, used (`DEVICE_USE_IMAGE`) partitions their policy.
 pub fn selinux_check(inp: &Inputs, l: &Layout, logs: &Path, secilc: Option<&Path>) -> PResult<Option<String>> {
     let ver = vendor_policy_version(l).unwrap_or_else(|| "0.0".into());
     let sys = Layout::tree(&l.build("system"));
@@ -88,7 +89,9 @@ pub fn selinux_check(inp: &Inputs, l: &Layout, logs: &Path, secilc: Option<&Path
         let legacy = t.join("etc/selinux/nonplat_sepolicy.cil");
         (p == "vendor" && legacy.is_file()).then_some(legacy)
     };
-    for p in ordered(&inp.copy) {
+    // created partitions hold system-side policy like copied ones
+    let system_side: Vec<String> = inp.copy.iter().chain(&inp.create).cloned().collect();
+    for p in ordered(&system_side) {
         let t = Layout::tree(&l.build(&p));
         if let Some(f) = own(&p, &t) {
             files.push(f);

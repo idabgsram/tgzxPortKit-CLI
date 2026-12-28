@@ -412,3 +412,187 @@ fn ota_zip_auto_slot_leaves_the_slot_to_the_updater() {
         .arg(format!("--only=vendor_b={}", img.display())).output().unwrap();
     assert_eq!(bad.status.code(), Some(1));
 }
+
+// ── firmware containers ─────────────────────────────────────────────────────
+
+/// Partition names an extraction reports.
+fn written(v: &serde_json::Value) -> Vec<String> {
+    v["partitions"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect()
+}
+
+/// ustar entry header + data, padded to 512.
+fn tar_entry(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut h = [0u8; 512];
+    h[..name.len()].copy_from_slice(name.as_bytes());
+    h[100..108].copy_from_slice(b"0000644\0");
+    h[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+    h[156] = b'0';
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[148..156].copy_from_slice(b"        ");
+    let sum: u32 = h.iter().map(|&b| b as u32).sum();
+    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    let mut v = h.to_vec();
+    v.extend_from_slice(data);
+    v.resize(v.len().div_ceil(512) * 512, 0);
+    v
+}
+
+/// LG KDZ holding a DZ with one zlib chunk per (partition, first 512-byte block, data).
+fn kdz_of(parts: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    use md5::{Digest, Md5};
+    use std::io::Write;
+    let mut chunks = Vec::new();
+    let mut all = Md5::new();
+    for (name, addr, data) in parts {
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(data).unwrap();
+        let z = e.finish().unwrap();
+        let mut h = vec![0u8; 512];
+        h[0..4].copy_from_slice(&[0x30, 0x12, 0x95, 0x78]);
+        h[4..4 + name.len()].copy_from_slice(name.as_bytes());
+        h[36..36 + name.len()].copy_from_slice(name.as_bytes());
+        h[100..104].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        h[104..108].copy_from_slice(&(z.len() as u32).to_le_bytes());
+        h[108..124].copy_from_slice(&Md5::digest(data));
+        h[124..128].copy_from_slice(&addr.to_le_bytes());
+        all.update(&h);
+        chunks.push([h, z].concat());
+    }
+    let mut dz = vec![0u8; 512];
+    dz[0..4].copy_from_slice(&[0x32, 0x96, 0x18, 0x74]);
+    dz[4..8].copy_from_slice(&2u32.to_le_bytes());
+    dz[8..12].copy_from_slice(&1u32.to_le_bytes());
+    dz[0x10..0x17].copy_from_slice(b"LM-TEST");
+    dz[0xC0..0xC4].copy_from_slice(&(chunks.len() as u32).to_le_bytes());
+    dz[0xC4..0xD4].copy_from_slice(&all.finalize());
+    for c in chunks {
+        dz.extend(c);
+    }
+    let mut k = vec![0u8; 1320];
+    k[0..4].copy_from_slice(&1320u32.to_le_bytes());
+    k[4..8].copy_from_slice(&0x2522_3824u32.to_le_bytes());
+    k[8..13].copy_from_slice(b"fw.dz");
+    k[264..272].copy_from_slice(&(dz.len() as u64).to_le_bytes());
+    k[272..280].copy_from_slice(&1320u64.to_le_bytes());
+    k.extend(dz);
+    k
+}
+
+#[test]
+fn info_and_extract_sony_sin() {
+    let t = tempfile::tempdir().unwrap();
+    let boot = pattern(70_000, 3);
+    let mut sin = tar_entry("boot.000", &boot);
+    sin.extend([0u8; 1024]);
+    let f = t.path().join("boot_X-FLASH-ALL.sin");
+    std::fs::write(&f, sin).unwrap();
+    let v = json(&["utils", "info", f.to_str().unwrap(), "--json"]);
+    assert_eq!(v["type"], "sin");
+    assert_eq!(v["image"], "boot");
+    assert_eq!(v["partitions"][0]["name"], "boot");
+    assert_eq!(v["partitions"][0]["size"], 70_000);
+    assert_eq!(v["parts"][0]["name"], "boot.000");
+    let text = String::from_utf8(run_ok(&["utils", "info", f.to_str().unwrap()])).unwrap();
+    assert!(text.contains("type: sin") && text.contains("boot.000"), "{text}");
+
+    let out = t.path().join("out");
+    let v = json(&["utils", "extract", f.to_str().unwrap(), out.to_str().unwrap(), "--json"]);
+    assert_eq!(written(&v), ["boot"]);
+    assert_eq!(std::fs::read(out.join("boot.img")).unwrap(), boot);
+    // asking for a partition the file does not hold
+    let o = tgzx().args(["utils", "extract", f.to_str().unwrap(), out.to_str().unwrap(), "--partition", "super"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("boot"));
+}
+
+#[test]
+fn info_and_extract_lg_kdz() {
+    let t = tempfile::tempdir().unwrap();
+    let (boot, laf) = (pattern(9000, 1), pattern(5000, 2));
+    let f = t.path().join("fw.kdz");
+    std::fs::write(&f, kdz_of(&[("boot_a", 100, &boot), ("laf_a", 200, &laf)])).unwrap();
+    let v = json(&["utils", "info", f.to_str().unwrap(), "--json"]);
+    assert_eq!(v["type"], "kdz");
+    assert_eq!(v["format"], "2.1");
+    assert_eq!(v["device"], "LM-TEST");
+    assert_eq!(names(&v), ["boot_a", "laf_a"]);
+    assert_eq!(v["partitions"][0]["size"], 9000);
+    assert_eq!(v["partitions"][0]["chunks"], 1);
+    assert_eq!(v["files"][0]["name"], "fw.dz");
+    let text = String::from_utf8(run_ok(&["utils", "info", f.to_str().unwrap()])).unwrap();
+    assert!(text.contains("type: kdz") && text.contains("laf_a"), "{text}");
+
+    let out = t.path().join("out");
+    let v = json(&["utils", "extract", f.to_str().unwrap(), out.to_str().unwrap(), "--partition", "laf_a", "--json"]);
+    assert_eq!(written(&v), ["laf_a"]);
+    assert_eq!(std::fs::read(out.join("laf_a.img")).unwrap(), laf);
+    assert!(!out.join("boot_a.img").exists());
+    run_ok(&["utils", "extract", f.to_str().unwrap(), out.to_str().unwrap()]);
+    assert_eq!(std::fs::read(out.join("boot_a.img")).unwrap(), boot);
+    let o = tgzx().args(["utils", "extract", f.to_str().unwrap(), out.to_str().unwrap(), "--partition", "nope"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+}
+
+#[test]
+fn info_and_extract_payload_inside_an_ota_zip() {
+    use std::io::Write;
+    let t = tempfile::tempdir().unwrap();
+    let (sys, ven) = (pattern(64 * 1024, 5), pattern(32 * 1024, 6));
+    let (sp, vp) = (t.path().join("s.src"), t.path().join("v.src"));
+    std::fs::write(&sp, &sys).unwrap();
+    std::fs::write(&vp, &ven).unwrap();
+    let pl = t.path().join("payload.bin");
+    let inputs = vec![
+        tgzx_fs::payload::writer::PartitionInput { name: "system".into(), image_path: &sp, filesystem_type: None },
+        tgzx_fs::payload::writer::PartitionInput { name: "vendor".into(), image_path: &vp, filesystem_type: None },
+    ];
+    tgzx_fs::payload::writer::PayloadWriter::new(inputs).write_to_path(&pl).unwrap();
+    // a vendor's own data where AOSP has `partial_update` (field 16, a bool)
+    let mut bytes = std::fs::read(&pl).unwrap();
+    let msize = u64::from_be_bytes(bytes[12..20].try_into().unwrap()) as usize;
+    let extra = [0x82, 0x01, 4, b'A', b'C', b'M', b'E'];
+    bytes[12..20].copy_from_slice(&((msize + extra.len()) as u64).to_be_bytes());
+    bytes.splice(24 + msize..24 + msize, extra);
+    std::fs::write(&pl, &bytes).unwrap();
+
+    let v = json(&["utils", "info", pl.to_str().unwrap(), "--json"]);
+    assert_eq!(v["type"], "payload");
+    assert_eq!(names(&v), ["system", "vendor"]);
+    assert_eq!(v["skipped_manifest_fields"][0], 16);
+
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    w.start_file("payload_properties.txt", stored).unwrap();
+    w.write_all(b"FILE_SIZE=1\n").unwrap();
+    w.start_file("payload.bin", stored).unwrap();
+    w.write_all(&bytes).unwrap();
+    let z = t.path().join("ota.zip");
+    std::fs::write(&z, w.finish().unwrap().into_inner()).unwrap();
+    let v = json(&["utils", "info", z.to_str().unwrap(), "--json"]);
+    assert_eq!(v["type"], "payload");
+    assert_eq!(v["container"], "zip");
+    assert_eq!(names(&v), ["system", "vendor"]);
+
+    let out = t.path().join("out");
+    let v = json(&["utils", "extract", z.to_str().unwrap(), out.to_str().unwrap(), "--partition", "vendor", "--json"]);
+    assert_eq!(written(&v), ["vendor"]);
+    assert_eq!(std::fs::read(out.join("vendor.img")).unwrap(), ven);
+    assert!(!out.join("system.img").exists());
+    run_ok(&["utils", "extract", pl.to_str().unwrap(), out.to_str().unwrap()]);
+    assert_eq!(std::fs::read(out.join("system.img")).unwrap(), sys);
+}
+
+#[test]
+fn extract_takes_super_images_and_refuses_other_files() {
+    let t = tempfile::tempdir().unwrap();
+    let s = super_img(t.path(), true);
+    let out = t.path().join("out");
+    let v = json(&["utils", "extract", s.to_str().unwrap(), out.to_str().unwrap(), "--partition", "product_a", "--json"]);
+    assert_eq!(written(&v), ["product_a"]);
+    assert_eq!(std::fs::metadata(out.join("product_a.img")).unwrap().len(), 4 * MIB);
+    let junk = t.path().join("junk.bin");
+    std::fs::write(&junk, pattern(5000, 1)).unwrap();
+    let o = tgzx().args(["utils", "extract", junk.to_str().unwrap(), out.to_str().unwrap()]).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("unknown"));
+}

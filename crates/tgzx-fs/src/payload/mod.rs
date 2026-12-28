@@ -35,6 +35,7 @@ pub mod header;
 pub mod ops;
 pub mod proto;
 pub mod reader;
+pub mod tolerant;
 pub mod verity;
 pub mod writer;
 

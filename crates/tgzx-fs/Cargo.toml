@@ -16,10 +16,12 @@ flate2 = "1"
 sha1 = "0.10"
 android-sparse = "0.6"
 sha2 = "0.10"
+md-5 = "0.10"
 brotli = "7"
 prost = "0.13"
 lzma-rust2 = "0.16"
-bzip2-rs = "0.1"
+# pure Rust (libbz2-rs-sys); decodes blocks that are longer compressed than raw
+bzip2 = "0.6"
 rsa = { version = "0.9", features = ["pem", "sha2"] }
 time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
 

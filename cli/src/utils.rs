@@ -17,8 +17,18 @@ use tgzx_fs::{FileNode, FileSource};
 
 #[derive(Subcommand)]
 pub enum UtilsCommand {
-    /// Show what an image is (LP super, ext4, EROFS, payload; raw or sparse)
+    /// Show what an image or firmware file is (LP super, ext4, EROFS, payload.bin, OTA zip,
+    /// Sony .sin, LG .kdz/.dz; raw or sparse)
     Info { file: PathBuf },
+    /// Take the partition images out of a firmware file: payload.bin, an OTA zip holding
+    /// one, a Sony .sin, an LG .kdz/.dz, or a super image. Writes <outdir>/<partition>.img
+    Extract {
+        file: PathBuf,
+        outdir: PathBuf,
+        /// Only this partition (repeatable)
+        #[arg(long = "partition")]
+        partitions: Vec<String>,
+    },
     /// Extract partitions from a raw or sparse super image
     Lpunpack {
         super_img: PathBuf,
@@ -110,6 +120,7 @@ pub enum FsKind {
 pub fn run(cmd: UtilsCommand, json_out: bool) -> Result<()> {
     match cmd {
         UtilsCommand::Info { file } => info(&file, json_out),
+        UtilsCommand::Extract { file, outdir, partitions } => extract(&file, &outdir, &partitions, json_out),
         UtilsCommand::Lpunpack { super_img, outdir, partitions } => lpunpack(&super_img, &outdir, &partitions, json_out),
         UtilsCommand::Lpmake(a) => lpmake(a, json_out),
         UtilsCommand::Simg2img { input, output } => {
@@ -162,6 +173,11 @@ enum Kind {
     Ext4,
     Erofs,
     Payload,
+    /// A zip without a payload.bin.
+    Zip,
+    Sin,
+    Kdz,
+    Dz,
     Unknown,
 }
 
@@ -172,6 +188,10 @@ impl Kind {
             Kind::Ext4 => "ext4",
             Kind::Erofs => "erofs",
             Kind::Payload => "payload",
+            Kind::Zip => "zip",
+            Kind::Sin => "sin",
+            Kind::Kdz => "kdz",
+            Kind::Dz => "dz",
             Kind::Unknown => "unknown",
         }
     }
@@ -195,6 +215,172 @@ fn detect(view: &mut RawView) -> Kind {
     } else {
         Kind::Unknown
     }
+}
+
+/// A firmware container, told by the first bytes of the file (`None`: look at it as an image).
+fn container(file: &Path) -> Result<Option<Kind>> {
+    use std::io::Read;
+    let mut head = [0u8; 8];
+    let mut f = std::fs::File::open(file).with_context(|| format!("open {}", file.display()))?;
+    let mut n = 0;
+    while n < head.len() {
+        match f.read(&mut head[n..])? {
+            0 => break,
+            k => n += k,
+        }
+    }
+    let head = &head[..n];
+    Ok(if tgzx_fs::kdz::is_kdz(head) {
+        Some(Kind::Kdz)
+    } else if tgzx_fs::kdz::is_dz(head) {
+        Some(Kind::Dz)
+    } else if head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06") {
+        Some(Kind::Zip)
+    } else if tgzx_fs::sin::is_sin(file) {
+        Some(Kind::Sin)
+    } else {
+        None
+    })
+}
+
+fn open_payload(file: &Path, base: u64) -> Result<tgzx_fs::payload::PayloadReader> {
+    tgzx_fs::payload::PayloadReader::open_at(file, base).map_err(|e| anyhow!("{}: {e}", file.display()))
+}
+
+fn payload_info(p: &tgzx_fs::payload::PayloadReader, v: &mut Value) {
+    v["block_size"] = json!(p.block_size());
+    v["partitions"] = p.partition_names().iter().map(|n| json!({ "name": n, "size": p.partition_size(n).unwrap_or(0) })).collect();
+    if !p.skipped_fields.is_empty() {
+        // a vendor's own data under AOSP field numbers; nothing extraction needs
+        v["skipped_manifest_fields"] = json!(p.skipped_fields);
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn container_info(file: &Path, kind: Kind, v: &mut Value) -> Result<Kind> {
+    match kind {
+        Kind::Zip => {
+            let Some(off) = tgzx_pipeline::firmware::payload_in_zip(file)? else {
+                v["files"] = json!(tgzx_pipeline::firmware::members(file)?.len());
+                return Ok(Kind::Zip);
+            };
+            payload_info(&open_payload(file, off)?, v);
+            v["container"] = json!("zip");
+            v["payload_offset"] = json!(off);
+            return Ok(Kind::Payload);
+        }
+        Kind::Sin => {
+            let i = tgzx_fs::sin::info(file)?;
+            v["image"] = json!(i.name);
+            v["container"] = json!(if i.gzip { "tar.gz" } else { "tar" });
+            v["image_size"] = json!(i.image_size);
+            if let Some(b) = i.block_size {
+                v["block_size"] = json!(b);
+            }
+            v["signed"] = json!(i.signed);
+            if let Some(n) = &i.note {
+                v["note"] = json!(n);
+            }
+            v["partitions"] = json!([{ "name": i.name, "size": i.image_size }]);
+            v["parts"] = i
+                .parts
+                .iter()
+                .map(|p| json!({ "name": p.name, "size": p.size, "sparse": p.sparse, "sha256": p.sha256.map(|h| hex(&h)) }))
+                .collect();
+        }
+        Kind::Kdz | Kind::Dz => {
+            let d = tgzx_fs::kdz::DzFile::open(file)?;
+            if let Some(k) = &d.kdz {
+                v["kdz_header"] = json!(format!("size {}, magic {:#010x}", k.header_size, k.magic));
+                v["files"] = k.entries.iter().map(|e| json!({ "name": e.name, "size": e.size, "offset": e.offset })).collect();
+            }
+            v["format"] = json!(format!("{}.{}", d.major, d.minor));
+            v["device"] = json!(d.device);
+            v["version"] = json!(d.version);
+            v["android"] = json!(d.android_version);
+            v["build_type"] = json!(d.build_type);
+            if let Some(t) = &d.build_time {
+                v["build_time"] = json!(t);
+            }
+            v["block_size"] = json!(d.block_size);
+            v["chunks"] = json!(d.chunks.len());
+            v["partitions"] = d
+                .partitions
+                .iter()
+                .map(|p| {
+                    json!({
+                        "name": p.name,
+                        "size": p.size,
+                        "lun": p.lun,
+                        "start": p.start,
+                        "chunks": p.chunks.len(),
+                        "data_size": p.data_size,
+                        "gpt_name": p.gpt_name,
+                    })
+                })
+                .collect();
+        }
+        _ => {}
+    }
+    Ok(kind)
+}
+
+fn print_info(kind: Kind, sparse: bool, v: &Value) {
+    use std::fmt::Write as _;
+    let mut o = String::new();
+    let _ = writeln!(o, "type: {}{}", kind.name(), if sparse { " (sparse)" } else { "" });
+    let _ = writeln!(o, "size: {}", v["size"]);
+    const KEYS: [&str; 20] = [
+        "container", "kdz_header", "format", "device", "version", "android", "build_type", "build_time", "image", "image_size", "signed",
+        "block_size", "chunks", "super_name", "slots", "metadata_size", "entries", "file_bytes", "skipped_manifest_fields", "note",
+    ];
+    for key in KEYS {
+        match &v[key] {
+            Value::Null => {}
+            Value::String(s) => {
+                let _ = writeln!(o, "{key}: {s}");
+            }
+            x => {
+                let _ = writeln!(o, "{key}: {x}");
+            }
+        }
+    }
+    if let Some(n) = v["files"].as_u64() {
+        let _ = writeln!(o, "files: {n}");
+    }
+    if let Some(files) = v["files"].as_array() {
+        let _ = writeln!(o, "files:");
+        for f in files {
+            let _ = writeln!(o, "  {:<24} {:>14}", f["name"].as_str().unwrap_or(""), f["size"]);
+        }
+    }
+    if let Some(parts) = v["partitions"].as_array() {
+        let _ = writeln!(o, "partitions:");
+        for p in parts {
+            let detail = match (p["group"].as_str(), p["lun"].as_u64()) {
+                (Some(g), _) => g.to_string(),
+                (None, Some(lun)) => format!("lun{lun}, {} chunks, {} bytes of data", p["chunks"], p["data_size"]),
+                _ => String::new(),
+            };
+            let _ = writeln!(o, "  {:<24} {:>14}  {}", p["name"].as_str().unwrap_or(""), p["size"], detail);
+        }
+    }
+    if let Some(parts) = v["parts"].as_array() {
+        let _ = writeln!(o, "parts:");
+        for p in parts {
+            let _ = writeln!(o, 
+                "  {:<24} {:>14}  {}",
+                p["name"].as_str().unwrap_or(""),
+                p["size"],
+                if p["sparse"] == true { "sparse" } else { "raw" }
+            );
+        }
+    }
+    // a closed pipe (`| head`) is not an error
+    let _ = std::io::stdout().lock().write_all(o.as_bytes());
 }
 
 /// An opened raw filesystem image.
@@ -252,6 +438,17 @@ fn count(n: &FileNode) -> (u64, u64) {
 }
 
 fn info(file: &Path, json_out: bool) -> Result<()> {
+    if let Some(kind) = container(file)? {
+        let mut v = json!({ "type": "", "sparse": false, "size": std::fs::metadata(file)?.len() });
+        let kind = container_info(file, kind, &mut v)?;
+        v["type"] = json!(kind.name());
+        if json_out {
+            println!("{v}");
+        } else {
+            print_info(kind, false, &v);
+        }
+        return Ok(());
+    }
     let mut view = RawView::open(file).with_context(|| format!("open {}", file.display()))?;
     let sparse = matches!(view, RawView::Sparse(_));
     let kind = detect(&mut view);
@@ -304,13 +501,7 @@ fn info(file: &Path, json_out: bool) -> Result<()> {
             }
         }
         Kind::Payload => {
-            let p = tgzx_fs::payload::PayloadReader::open(file).map_err(|e| anyhow!("{e:?}"))?;
-            v["block_size"] = json!(p.block_size());
-            v["partitions"] = p
-                .partition_names()
-                .iter()
-                .map(|n| json!({ "name": n, "size": p.partition_size(n).unwrap_or(0) }))
-                .collect();
+            payload_info(&open_payload(file, 0)?, &mut v);
         }
         _ => {}
     }
@@ -319,25 +510,81 @@ fn info(file: &Path, json_out: bool) -> Result<()> {
         println!("{v}");
         return Ok(());
     }
-    println!("type: {}{}", kind.name(), if sparse { " (sparse)" } else { "" });
-    println!("size: {}", v["size"]);
-    for key in ["block_size", "super_name", "slots", "metadata_size", "entries", "file_bytes"] {
-        if !v[key].is_null() {
-            println!("{key}: {}", v[key]);
-        }
-    }
-    if let Some(parts) = v["partitions"].as_array() {
-        println!("partitions:");
-        for p in parts {
-            println!(
-                "  {:<24} {:>14}  {}",
-                p["name"].as_str().unwrap_or(""),
-                p["size"],
-                p["group"].as_str().unwrap_or("")
-            );
-        }
-    }
+    print_info(kind, sparse, &v);
     Ok(())
+}
+
+// ── firmware containers ─────────────────────────────────────────────────────
+
+/// `only` when given, else `all`; every name must be in `all`.
+fn pick(all: Vec<String>, only: &[String], what: &str) -> Result<Vec<String>> {
+    if only.is_empty() {
+        return Ok(all);
+    }
+    for n in only {
+        if !all.contains(n) {
+            bail!("{what} has no partition {n} (it has: {})", all.join(", "));
+        }
+    }
+    Ok(only.to_vec())
+}
+
+fn extract(file: &Path, outdir: &Path, only: &[String], json_out: bool) -> Result<()> {
+    let img = |n: &str| outdir.join(format!("{n}.img"));
+    let what = file.display().to_string();
+    let payload = |base: u64| -> Result<Vec<String>> {
+        let mut r = open_payload(file, base)?;
+        if r.is_delta() {
+            bail!("{what}: incremental payload; a full OTA is needed");
+        }
+        let names = pick(r.partition_names().iter().map(|n| n.to_string()).collect(), only, &what)?;
+        for n in &names {
+            tgzx_fs::lp::check_partition_name(n)?;
+            let tmp = outdir.join(format!("{n}.img.part"));
+            r.extract_partition(n, &tmp, None, |_| {}).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                anyhow!("{n} from {what}: {e}")
+            })?;
+            std::fs::rename(&tmp, img(n))?;
+        }
+        Ok(names)
+    };
+    let names = match container(file)? {
+        Some(Kind::Kdz | Kind::Dz) => {
+            let d = tgzx_fs::kdz::DzFile::open(file)?;
+            let names = pick(d.partitions.iter().map(|p| p.name.clone()).collect(), only, &what)?;
+            std::fs::create_dir_all(outdir)?;
+            for n in &names {
+                d.extract_partition(n, &img(n))?;
+            }
+            names
+        }
+        Some(Kind::Sin) => {
+            let name = tgzx_fs::sin::info(file)?.name;
+            let names = pick(vec![name], only, &what)?;
+            std::fs::create_dir_all(outdir)?;
+            tgzx_fs::sin::extract(file, &img(&names[0]))?;
+            names
+        }
+        Some(_) => match tgzx_pipeline::firmware::payload_in_zip(file)? {
+            Some(off) => payload(off)?,
+            None => bail!("{what}: no payload.bin in this zip"),
+        },
+        None => {
+            let mut view = RawView::open(file).with_context(|| format!("open {what}"))?;
+            match detect(&mut view) {
+                Kind::Payload => payload(0)?,
+                Kind::Super => return lpunpack(file, outdir, only, json_out),
+                k => bail!("{what}: not a firmware file to take partitions out of (detected: {})", k.name()),
+            }
+        }
+    };
+    if !json_out {
+        for n in &names {
+            println!("{}", img(n).display());
+        }
+    }
+    done(json_out, json!({ "partitions": names }))
 }
 
 // ── lp ──────────────────────────────────────────────────────────────────────

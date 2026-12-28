@@ -1,6 +1,6 @@
 //! Firmware containers used as recipe inputs: super images (raw or sparse), zips,
-//! tars (Samsung `.tar.md5` included), `payload.bin`, and lz4 frames. Members ending in
-//! `.lz4` are decompressed on extraction.
+//! tars (Samsung `.tar.md5` included), `payload.bin`, lz4 frames, Sony `.sin` files and
+//! LG `.kdz` / `.dz` files. Members ending in `.lz4` are decompressed on extraction.
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -18,6 +18,10 @@ pub enum Kind {
     Payload,
     /// lz4 frame.
     Lz4,
+    /// Sony `.sin`: a tar (plain or gzip) of one image's signature file and data parts.
+    Sin,
+    /// LG `.dz`, or the `.kdz` holding one.
+    Dz,
     Other,
 }
 
@@ -35,6 +39,7 @@ pub fn kind(p: &Path) -> PResult<Kind> {
         _ if head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06") => Kind::Zip,
         _ if head.starts_with(b"CrAU") => Kind::Payload,
         _ if u32_at(0) == Some(LZ4_FRAME_MAGIC) => Kind::Lz4,
+        _ if tgzx_fs::kdz::is_dz(&head) || tgzx_fs::kdz::is_kdz(&head) => Kind::Dz,
         _ if u32_at(0) == Some(tgzx_fs::sparse::SPARSE_MAGIC) || u32_at(4096) == Some(LP_GEOMETRY_MAGIC) => {
             // a sparse image is only taken as super when LP metadata parses
             if tgzx_fs::lp::open_super_img(p).is_ok() {
@@ -43,7 +48,14 @@ pub fn kind(p: &Path) -> PResult<Kind> {
                 Kind::Other
             }
         }
-        _ if head.get(257..262) == Some(b"ustar") => Kind::Tar,
+        _ if head.get(257..262) == Some(b"ustar") => {
+            if tgzx_fs::sin::is_sin(p) {
+                Kind::Sin
+            } else {
+                Kind::Tar
+            }
+        }
+        _ if head.starts_with(&[0x1f, 0x8b]) && tgzx_fs::sin::is_sin(p) => Kind::Sin,
         _ => Kind::Other,
     })
 }
@@ -222,5 +234,54 @@ pub fn payload_partition(payload: &Path, name: &str, out: &Path) -> PResult<()> 
     let tmp = out.with_extension("part");
     r.extract_partition(name, &tmp, None, |_| {})
         .map_err(|e| PError::Input(format!("{name} from {}: {e}", payload.display())))?;
+    io(out, std::fs::rename(&tmp, out))
+}
+
+/// Where an OTA zip keeps its `payload.bin`: the byte offset of the stored data, which
+/// [`tgzx_fs::payload::PayloadReader::open_at`] reads in place. `None` without a
+/// `payload.bin`; an error when it is compressed (OTA zips store it as is).
+pub fn payload_in_zip(zip: &Path) -> PResult<Option<u64>> {
+    let mut z = open_zip(zip)?;
+    let names: Vec<String> = z.file_names().map(String::from).collect();
+    let Some(member) = find_member(&names, "payload.bin").filter(|m| m.ends_with("payload.bin")) else {
+        return Ok(None);
+    };
+    let e = z.by_name(member).map_err(|e| PError::Input(format!("{member} in {}: {e}", zip.display())))?;
+    if e.compression() != zip::CompressionMethod::Stored {
+        return Err(PError::Input(format!("{}: {member} is compressed inside the zip; unzip it and use the payload.bin", zip.display())));
+    }
+    Ok(Some(e.data_start()))
+}
+
+fn fw_err(file: &Path, e: tgzx_fs::FsError) -> PError {
+    PError::Input(format!("{}: {e}", file.display()))
+}
+
+/// Name of the image a Sony `.sin` holds (`super`, `boot`, ...).
+pub fn sin_name(sin: &Path) -> PResult<String> {
+    Ok(tgzx_fs::sin::info(sin).map_err(|e| fw_err(sin, e))?.name)
+}
+
+/// Writes the raw image of a Sony `.sin` to `out` (parts checked against the hash list
+/// of its signature file).
+pub fn sin_image(sin: &Path, out: &Path) -> PResult<()> {
+    let tmp = out.with_extension("part");
+    tgzx_fs::sin::extract(sin, &tmp).map_err(|e| fw_err(sin, e))?;
+    io(out, std::fs::rename(&tmp, out))
+}
+
+/// Whether an LG `.kdz` / `.dz` has data for partition `name`.
+pub fn dz_has(dz: &Path, name: &str) -> PResult<bool> {
+    Ok(tgzx_fs::kdz::DzFile::open(dz).map_err(|e| fw_err(dz, e))?.partition(name).is_some())
+}
+
+/// Writes partition `name` of an LG `.kdz` / `.dz` to `out` as a raw image.
+pub fn dz_partition(dz: &Path, name: &str, out: &Path) -> PResult<()> {
+    let d = tgzx_fs::kdz::DzFile::open(dz).map_err(|e| fw_err(dz, e))?;
+    if let Some(dir) = out.parent() {
+        io(dir, std::fs::create_dir_all(dir))?;
+    }
+    let tmp = out.with_extension("part");
+    d.extract_partition(name, &tmp).map_err(|e| fw_err(dz, e))?;
     io(out, std::fs::rename(&tmp, out))
 }

@@ -26,23 +26,48 @@ use super::{PayloadError, PayloadResult, PayloadHeader};
 /// manifest up front, then exposes lazy per-partition extraction.
 pub struct PayloadReader {
     file: File,
+    /// Where the payload starts in the file (0 for a `payload.bin`).
+    base: u64,
     pub header: PayloadHeader,
     pub manifest: Manifest,
+    /// AOSP manifest fields left out because a vendor stores other data under their
+    /// numbers (see [`super::tolerant`]).
+    pub skipped_fields: Vec<u32>,
 }
 
 impl PayloadReader {
     /// Open + parse a payload.bin from disk.
     pub fn open(path: &Path) -> PayloadResult<Self> {
+        Self::open_at(path, 0)
+    }
+
+    /// Open a payload stored inside another file (an uncompressed zip member) at byte
+    /// offset `base`.
+    pub fn open_at(path: &Path, base: u64) -> PayloadResult<Self> {
         let mut file = File::open(path)?;
-        let header = PayloadHeader::parse(&mut file)?;
+        file.seek(SeekFrom::Start(base))?;
+        let mut head = [0u8; 24];
+        let mut n = 0;
+        while n < head.len() {
+            match file.read(&mut head[n..])? {
+                0 => break,
+                k => n += k,
+            }
+        }
+        let header = PayloadHeader::parse(&mut std::io::Cursor::new(&head[..n]))?;
 
         // The manifest lives directly after the fixed header.
-        file.seek(SeekFrom::Start(header.manifest_offset))?;
+        let left = file.metadata()?.len().saturating_sub(base + header.manifest_offset);
+        if header.manifest_size > left {
+            return Err(PayloadError::Decode(format!("manifest of {} bytes in a file with {left} left (truncated?)", header.manifest_size)));
+        }
+        file.seek(SeekFrom::Start(base + header.manifest_offset))?;
         let mut manifest_buf = vec![0u8; header.manifest_size as usize];
         file.read_exact(&mut manifest_buf)?;
-        let manifest = Manifest::decode(manifest_buf.as_slice())?;
+        let (clean, skipped_fields) = super::tolerant::sanitize(&manifest_buf)?;
+        let manifest = Manifest::decode(clean.as_slice())?;
 
-        Ok(Self { file, header, manifest })
+        Ok(Self { file, base, header, manifest, skipped_fields })
     }
 
     /// Effective block size for this payload (defaults to 4096).
@@ -283,7 +308,7 @@ impl PayloadReader {
 
     /// Read the raw (possibly compressed) bytes for a single op.
     pub fn read_op_body(&mut self, op: &InstallOperation) -> PayloadResult<Vec<u8>> {
-        let offset = self.header.data_blob_offset + op.data_offset.unwrap_or_default();
+        let offset = self.base + self.header.data_blob_offset + op.data_offset.unwrap_or_default();
         let len = op.data_length.unwrap_or_default();
         self.file.seek(SeekFrom::Start(offset))?;
         let mut buf = vec![0u8; len as usize];

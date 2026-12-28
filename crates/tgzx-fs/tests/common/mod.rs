@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 //! Fixture builders shared by the integration tests. Everything is generated; no firmware.
 
+pub mod fw;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tgzx_fs::erofs::builder::ErofsBuilder;

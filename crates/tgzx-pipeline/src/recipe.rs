@@ -195,7 +195,8 @@ pub fn load(resources: &Path, rom: &str, device: &str, build_type: &str, inputs_
 /// Finds `images/<p><suffix>.img|.ext` in a recipe dir, else takes `<p><suffix>` out of the
 /// recipe's image file (`SOURCE_IMAGE_FILE` / `DEVICE_IMAGE_FILE`): a super image, a zip
 /// or tar (Samsung AP `.tar.md5`, lz4 members) holding partition images, a super image,
-/// a `payload.bin` or an AP tar, or a `payload.bin`. With no image file, `images/payload.bin`
+/// a `payload.bin` or an AP tar, a `payload.bin`, a Sony `.sin` holding the super image, or
+/// an LG `.kdz` / `.dz` (its super image, and its other partitions by name). With no image file, `images/payload.bin`
 /// is used like the old engine did. Everything taken out is cached under `out`.
 struct Finder {
     images: PathBuf,
@@ -210,13 +211,15 @@ struct Finder {
     /// partitions the AP tar lacks (odm, ...).
     samsung: Option<(PathBuf, Vec<String>)>,
     payload: Option<PathBuf>,
+    /// An LG `.kdz` / `.dz`: partitions outside its super image (boot, ...) come from it.
+    dz: Option<PathBuf>,
 }
 
 impl Finder {
     fn new(dir: &Path, super_file: Option<&str>, suffix: &'static str, out: &Path) -> Self {
         let images = dir.join("images");
         let super_file = super_file.filter(|s| !s.is_empty()).map(|s| images.join(s));
-        Finder { images, super_file, suffix, out: out.to_path_buf(), meta: None, resolved: false, archive: None, samsung: None, payload: None }
+        Finder { images, super_file, suffix, out: out.to_path_buf(), meta: None, resolved: false, archive: None, samsung: None, payload: None, dz: None }
     }
 
     /// Runs `make` to produce `dst` from `src` unless `dst` already came from this `src`.
@@ -258,6 +261,23 @@ impl Finder {
                 let name = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
                 let dst = self.cached(&self.out.join(&name), &f, |d| firmware::unlz4(&f, d))?;
                 return self.open(dst, depth + 1);
+            }
+            Kind::Sin => {
+                // one image per file: the super image is what a recipe names here
+                let name = firmware::sin_name(&f)?;
+                let dst = self.cached(&self.out.join(format!("{name}.img")), &f, |d| firmware::sin_image(&f, d))?;
+                return self.open(dst, depth + 1);
+            }
+            Kind::Dz => {
+                let has_super = firmware::dz_has(&f, "super")?;
+                if !has_super && !firmware::dz_has(&f, "system")? && !firmware::dz_has(&f, &format!("system{}", self.suffix))? {
+                    return Err(PError::Input(format!("{}: this firmware has neither a super nor a system partition", f.display())));
+                }
+                self.dz = Some(f.clone());
+                if has_super {
+                    let dst = self.cached(&self.out.join("super.img"), &f, |d| firmware::dz_partition(&f, "super", d))?;
+                    return self.open(dst, depth + 1);
+                }
             }
             Kind::Zip | Kind::Tar => {
                 let names = firmware::members(&f)?;
@@ -301,6 +321,14 @@ impl Finder {
                 let members = firmware::members(&t)?;
                 if let Some(found) = self.archive_part(&t, &members, p, &name)? {
                     return Ok(Some(found));
+                }
+            }
+        }
+        if let Some(dz) = self.dz.clone() {
+            for n in [name.as_str(), p] {
+                if firmware::dz_has(&dz, n)? {
+                    let dst = self.cached(&self.out.join(format!("{n}.img")), &dz, |d| firmware::dz_partition(&dz, n, d))?;
+                    return self.raw(&dst, &name).map(Some);
                 }
             }
         }

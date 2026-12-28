@@ -14,7 +14,7 @@ that make them work together. Then it builds new partition images and, if you as
 a zip you can flash.
 
 It does not need root, `sudo` or `mount`. All image work (ext4, EROFS, sparse images,
-super images, payload.bin, Samsung tar files) is built into the tool.
+super images, payload.bin, Samsung tar files, Sony `.sin`, LG `.kdz`) is built into the tool.
 
 Supported: Android 12 and newer, on Treble/GKI devices.
 
@@ -423,6 +423,46 @@ Small tools for working with images by hand:
 | `unpack` / `repack` | unpacks an ext4 or EROFS image into a workspace folder, and builds an image from it again |
 
 Run `tgzx utils <command> --help` for the options.
+
+### Firmware files
+
+Phone makers pack their firmware in different ways. `tgzx utils extract` reads these
+directly and writes one `<partition>.img` per partition into a folder:
+
+| Firmware | What is inside | Example |
+| --- | --- | --- |
+| `payload.bin`, or the OTA zip that holds it | every partition of an A/B update | `tgzx utils extract ota.zip out/` |
+| Sony `.sin` (what XperiFirm downloads) | one image per file, for example the super image | `tgzx utils extract super_X-FLASH-ALL-25B1.sin out/` |
+| LG `.kdz` or `.dz` | all partitions of the phone | `tgzx utils extract firmware.kdz out/ --partition super` |
+| super image | the dynamic partitions (same as `lpunpack`) | `tgzx utils extract super.img out/` |
+
+Add `--partition NAME` (more than once if you like) to take out only some partitions.
+`tgzx utils info <file>` shows the partitions and their sizes first.
+
+Good to know:
+
+- The files are checked while they are read: Sony parts against the SHA-256 list in the
+  `.sin`, LG chunks against their MD5, payload partitions against the SHA-256 in the
+  payload. A damaged download stops with an error instead of giving a broken image.
+- Areas the firmware leaves empty are not written, so a 20 GB super image only uses the
+  disk space of its real content.
+- An LG image has the full size of its partition. A partition without data in the
+  firmware (for example `userdata` on some models) is not listed.
+- Not read yet: LG files with zstd-compressed chunks and KDZ files with an older header
+  (the error says which it is), and the old Sony `.sin` format from before the tar-based
+  one (reported as an unknown file).
+
+A recipe can name such a file as its image file, the same way it names a super image:
+
+```text
+# sources/myrom/config, with the file (or a link to it) in sources/myrom/images/
+SOURCE_IMAGE_FILE=super_X-FLASH-ALL-25B1.sin    # Sony: the .sin of the super image
+SOURCE_IMAGE_FILE=firmware.kdz                  # LG: the whole KDZ
+SOURCE_IMAGE_FILE=ota.zip                       # A/B OTA zip with payload.bin
+```
+
+`tgzx make` takes the super image out once, keeps it in its work folder, and reuses it
+until the firmware file changes.
 
 ## How the recipes folder is laid out
 

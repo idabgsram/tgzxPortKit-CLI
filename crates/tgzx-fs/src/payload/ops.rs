@@ -99,7 +99,7 @@ pub fn decompress_op_body(
         OpType::Zero | OpType::Discard => Ok(vec![0u8; expected_len as usize]),
         OpType::ReplaceBz => {
             let mut out = Vec::with_capacity(expected_len as usize);
-            let mut reader = bzip2_rs::DecoderReader::new(body);
+            let mut reader = bzip2::read::BzDecoder::new(body);
             reader
                 .read_to_end(&mut out)
                 .map_err(|e| PayloadError::Unsupported(format!("BZ2 decode: {e}")))?;

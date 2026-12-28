@@ -143,7 +143,7 @@ fn decompress_section(kind: CompType, src: &[u8]) -> PayloadResult<Vec<u8>> {
         CompType::Raw => Ok(src.to_vec()),
         CompType::Bz2 => {
             let mut out = Vec::new();
-            let mut reader = bzip2_rs::DecoderReader::new(src);
+            let mut reader = bzip2::read::BzDecoder::new(src);
             reader
                 .read_to_end(&mut out)
                 .map_err(|e| PayloadError::Unsupported(format!("bsdiff: bz2 decode: {e}")))?;

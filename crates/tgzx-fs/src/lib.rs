@@ -1,4 +1,5 @@
-//! Android image formats: sparse, LP (super), ext4, EROFS, and A/B OTA payloads.
+//! Android image formats: sparse, LP (super), ext4, EROFS, A/B OTA payloads, and the
+//! vendor firmware containers Sony `.sin` and LG KDZ / DZ.
 
 pub mod backing;
 pub mod bootimg;
@@ -6,10 +7,13 @@ pub mod cpio;
 pub mod erofs;
 pub mod error;
 pub mod ext4;
+pub mod kdz;
 pub mod lp;
 pub mod payload;
 pub mod puffin;
+pub mod rawout;
 pub mod simg;
+pub mod sin;
 pub mod sparse;
 pub mod zucchini;
 

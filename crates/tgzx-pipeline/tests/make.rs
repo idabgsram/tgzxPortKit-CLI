@@ -81,6 +81,30 @@ fn selinux_missing_policy_files_is_a_warning_even_with_secilc() {
     assert!(w.unwrap().contains("files missing"));
 }
 
+/// A partition the recipe creates (`SOURCE_CREATE_IMAGE`) is checked like a copied one: its
+/// policy and mapping files are part of what `secilc` compiles.
+#[test]
+fn selinux_check_reads_the_policy_of_created_partitions() {
+    let t = tempfile::tempdir().unwrap();
+    let src = format!("{}\nSOURCE_CREATE_IMAGE=system_ext\n", SRC_CFG.replace("SOURCE_MAKE_FILE=product,system,vendor", "SOURCE_MAKE_FILE=product,system,system_ext,vendor"));
+    let res = recipe(t.path(), &src, DEV_CFG);
+    let work = t.path().join("work");
+    let (r, i) = load(&res, "rom", "dev", "debug", &work.join("inputs")).unwrap();
+    assert_eq!(i.create, ["system_ext"]);
+    let l = Layout::new(&work.join("b"));
+    prepare(&r, &i, &l).unwrap();
+    // what the recipe's system_ext.sh would put into the new partition
+    let se = Layout::tree(&l.build("system_ext")).join("etc/selinux");
+    write(&se.join("system_ext_sepolicy.cil"), "; system_ext policy\n");
+    write(&se.join("mapping/31.0.cil"), "; system_ext mapping\n");
+    let logs = work.join("logs");
+    selinux_check(&i, &l, &logs, None).unwrap();
+    let mut seen: Vec<String> = std::fs::read_dir(logs.join("selinux")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    seen.sort();
+    assert!(seen.iter().any(|n| n.ends_with("_system_ext_sepolicy.cil")), "{seen:?}");
+    assert!(seen.iter().any(|n| n.ends_with("_31.0.cil")), "{seen:?}");
+}
+
 /// A release build of the fixture: EROFS images, no super (dynamic_zip only), post-build
 /// scripts, and a flashable zip whose tbp data rebuilds each image exactly.
 #[test]

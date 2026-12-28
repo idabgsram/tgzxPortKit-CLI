@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 
 use common::*;
-use tgzx_pipeline::firmware::{extract_member, kind, members, Kind};
+use tgzx_pipeline::firmware::{extract_member, kind, members, payload_in_zip, Kind};
 use tgzx_pipeline::recipe::load;
 
 /// ustar entry header + data, padded to 512.
@@ -195,4 +195,147 @@ fn partition_images_inside_a_zip() {
     let (_, i) = load(&res, "rom", "dev", "debug", &t.path().join("work/inputs")).unwrap();
     assert!(system_has_src_apk(&i.source["system"]));
     assert_eq!(std::fs::read(&i.source["vendor"]).unwrap(), std::fs::read(&parts[2].1).unwrap());
+}
+
+/// Sony `.sin`: a tar of `<name>.NNN` parts (no signature file here).
+fn sin_of(name: &str, part: &[u8]) -> Vec<u8> {
+    let mut v = tar_entry(&format!("{name}.000"), part);
+    v.extend([0u8; 1024]);
+    v
+}
+
+/// LG DZ with one zlib chunk per (partition, first 512-byte block, data); no partition table.
+fn dz_of(parts: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    use md5::{Digest, Md5};
+    let mut chunks = Vec::new();
+    let mut all = Md5::new();
+    for (name, addr, data) in parts {
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(data).unwrap();
+        let z = e.finish().unwrap();
+        let mut h = vec![0u8; 512];
+        h[0..4].copy_from_slice(&[0x30, 0x12, 0x95, 0x78]);
+        h[4..4 + name.len()].copy_from_slice(name.as_bytes());
+        h[36..36 + name.len()].copy_from_slice(name.as_bytes());
+        h[100..104].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        h[104..108].copy_from_slice(&(z.len() as u32).to_le_bytes());
+        h[108..124].copy_from_slice(&Md5::digest(data));
+        h[124..128].copy_from_slice(&addr.to_le_bytes());
+        all.update(&h);
+        chunks.push([h, z].concat());
+    }
+    let mut f = vec![0u8; 512];
+    f[0..4].copy_from_slice(&[0x32, 0x96, 0x18, 0x74]);
+    f[4..8].copy_from_slice(&2u32.to_le_bytes());
+    f[8..12].copy_from_slice(&1u32.to_le_bytes());
+    f[0xC0..0xC4].copy_from_slice(&(chunks.len() as u32).to_le_bytes());
+    f[0xC4..0xD4].copy_from_slice(&all.finalize());
+    for c in chunks {
+        f.extend(c);
+    }
+    f
+}
+
+/// LG KDZ holding `dz`.
+fn kdz_of(dz: &[u8]) -> Vec<u8> {
+    let mut h = vec![0u8; 1320];
+    h[0..4].copy_from_slice(&1320u32.to_le_bytes());
+    h[4..8].copy_from_slice(&0x2522_3824u32.to_le_bytes());
+    h[8..13].copy_from_slice(b"fw.dz");
+    h[264..272].copy_from_slice(&(dz.len() as u64).to_le_bytes());
+    h[272..280].copy_from_slice(&1320u64.to_le_bytes());
+    h.extend(dz);
+    h
+}
+
+fn raw_super(res: &Path, dir: &Path) -> Vec<u8> {
+    let raw = dir.join("super.raw");
+    tgzx_fs::sparse::unsparse(&res.join("sources/rom/images/super.img"), &raw).unwrap();
+    std::fs::read(&raw).unwrap()
+}
+
+#[test]
+fn vendor_containers_by_magic() {
+    let t = tempfile::tempdir().unwrap();
+    let dz = dz_of(&[("boot", 0, b"boot image")]);
+    let cases: [(&str, Vec<u8>, Kind); 4] = [
+        ("super_X-FLASH-ALL.sin", sin_of("super", b"raw image"), Kind::Sin),
+        ("fw.dz", dz.clone(), Kind::Dz),
+        ("fw.kdz", kdz_of(&dz), Kind::Dz),
+        ("ap.tar", tar_md5(&[("super.img", b"x".to_vec())]), Kind::Tar),
+    ];
+    for (n, d, k) in cases {
+        let p = t.path().join(n);
+        std::fs::write(&p, d).unwrap();
+        assert_eq!(kind(&p).unwrap(), k, "{n}");
+    }
+}
+
+#[test]
+fn source_from_sony_sin() {
+    let t = tempfile::tempdir().unwrap();
+    let res = recipe(t.path(), SRC_CFG, DEV_CFG);
+    // the fixture super is an Android sparse image, which is what a .sin part is
+    let sup = take_source_super(&res, "super_X-FLASH-ALL.sin");
+    std::fs::write(res.join("sources/rom/images/super_X-FLASH-ALL.sin"), sin_of("super", &sup)).unwrap();
+    let (r, i) = load(&res, "rom", "dev", "debug", &t.path().join("work/inputs")).unwrap();
+    assert_eq!(r.sdk, 36);
+    assert!(system_has_src_apk(&i.source["system"]));
+    assert!(i.source["product"].is_file() && i.source["vendor"].is_file());
+}
+
+#[test]
+fn source_from_lg_kdz() {
+    let t = tempfile::tempdir().unwrap();
+    let res = recipe(t.path(), SRC_CFG, DEV_CFG);
+    let raw = raw_super(&res, t.path());
+    take_source_super(&res, "fw.kdz");
+    std::fs::write(res.join("sources/rom/images/fw.kdz"), kdz_of(&dz_of(&[("boot", 0, b"boot image"), ("super", 4096, &raw)]))).unwrap();
+    let (_, i) = load(&res, "rom", "dev", "debug", &t.path().join("work/inputs")).unwrap();
+    assert!(system_has_src_apk(&i.source["system"]));
+    assert!(i.source["product"].is_file() && i.source["vendor"].is_file());
+}
+
+#[test]
+fn kdz_without_a_super_partition_is_a_clear_error() {
+    let t = tempfile::tempdir().unwrap();
+    let res = recipe(t.path(), SRC_CFG, DEV_CFG);
+    take_source_super(&res, "fw.kdz");
+    std::fs::write(res.join("sources/rom/images/fw.kdz"), kdz_of(&dz_of(&[("boot", 0, b"boot image")]))).unwrap();
+    let e = load(&res, "rom", "dev", "debug", &t.path().join("work/inputs")).unwrap_err().to_string();
+    assert!(e.contains("super") && e.contains("fw.kdz"), "{e}");
+}
+
+#[test]
+fn payload_position_inside_a_zip() {
+    let t = tempfile::tempdir().unwrap();
+    let res = recipe(t.path(), SRC_CFG, DEV_CFG);
+    let parts = source_images(&res, &t.path().join("parts"));
+    let pl = t.path().join("payload.bin");
+    payload(&parts, &pl);
+    let bytes = std::fs::read(&pl).unwrap();
+    // OTA zips store payload.bin without compression: it is read in place
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    w.start_file("META-INF/com/android/metadata", stored).unwrap();
+    w.write_all(b"ota-type=AB\n").unwrap();
+    w.start_file("payload.bin", stored).unwrap();
+    w.write_all(&bytes).unwrap();
+    let z = t.path().join("ota.zip");
+    std::fs::write(&z, w.finish().unwrap().into_inner()).unwrap();
+    let off = payload_in_zip(&z).unwrap().expect("payload.bin found");
+    assert_eq!(std::fs::read(&z).unwrap()[off as usize..off as usize + bytes.len()], bytes[..]);
+    let mut r = tgzx_fs::payload::PayloadReader::open_at(&z, off).map_err(|e| e.to_string()).unwrap();
+    let out = t.path().join("vendor.img");
+    r.extract_partition("vendor", &out, None, |_| {}).unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&parts[2].1).unwrap());
+
+    // no payload.bin: None; a compressed one: an error that says what to do
+    let other = t.path().join("other.zip");
+    std::fs::write(&other, zip_of(&[("x", b"x".to_vec())])).unwrap();
+    assert!(payload_in_zip(&other).unwrap().is_none());
+    let packed = t.path().join("packed.zip");
+    std::fs::write(&packed, zip_of(&[("payload.bin", bytes.clone())])).unwrap();
+    let e = payload_in_zip(&packed).unwrap_err().to_string();
+    assert!(e.contains("compressed"), "{e}");
 }
