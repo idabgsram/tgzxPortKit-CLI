@@ -432,11 +432,12 @@ mod tests {
         assert!(BootImage::parse(&img).is_err());
     }
 
-    /// The MIUI Pie whyred boot.img (v0, gzip ramdisk, verity signature tail).
+    /// The MIUI Pie whyred boot.img (v0, gzip ramdisk, verity signature tail),
+    /// named by `TGZX_TEST_BOOT_IMG`.
     #[test]
     #[ignore]
     fn miui_whyred_round_trip() {
-        let path = "/home/tgzx/android/toolkit/work/whyred/inspect/boot.img";
+        let path = std::env::var("TGZX_TEST_BOOT_IMG").expect("TGZX_TEST_BOOT_IMG");
         let img = std::fs::read(path).unwrap();
         let p = BootImage::parse(&img).unwrap();
         assert_eq!(p.to_bytes(), img);

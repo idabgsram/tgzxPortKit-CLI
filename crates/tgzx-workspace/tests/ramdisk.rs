@@ -45,10 +45,11 @@ fn implied_parents_and_host_edits() {
 }
 
 /// The MIUI Pie whyred boot.img ramdisk: cpio -> workspace -> cpio keeps every entry.
+/// `TGZX_TEST_BOOT_IMG` names the file.
 #[test]
 #[ignore]
 fn miui_whyred_ramdisk_round_trip() {
-    let img = std::fs::read("/home/tgzx/android/toolkit/work/whyred/inspect/boot.img").unwrap();
+    let img = std::fs::read(std::env::var("TGZX_TEST_BOOT_IMG").expect("TGZX_TEST_BOOT_IMG")).unwrap();
     let b = tgzx_fs::bootimg::BootImage::parse(&img).unwrap();
     let (ents, c) = read_ramdisk(b.ramdisk()).unwrap();
     assert_eq!(c, Compression::Gzip);
