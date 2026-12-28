@@ -80,14 +80,47 @@ fn sibling_links(workspaces: &[PathBuf]) -> PResult<Vec<(PathBuf, PathBuf)>> {
     Ok(out)
 }
 
+/// Makes `link` lead to the folder `target`.
 #[cfg(unix)]
-fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+pub fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
+/// Makes `link` lead to the folder `target`. Windows lets only administrators and
+/// Developer Mode make symlinks; anyone may make a junction.
 #[cfg(windows)]
-fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_dir(target, link)
+pub fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(target, link).or_else(|_| junction(target, link))
+}
+
+#[cfg(windows)]
+fn junction(target: &Path, link: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let (target, link) = (std::path::absolute(target)?, std::path::absolute(link)?);
+    let out = std::process::Command::new("cmd")
+        .raw_arg(format!("/C mklink /J \"{}\" \"{}\"", link.display(), target.display()))
+        .output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string()))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn junction_leads_to_the_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let (dir, link) = (t.path().join("a dir"), t.path().join("a link"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("f"), "x").unwrap();
+        super::junction(&dir, &link).unwrap();
+        assert_eq!(std::fs::read(link.join("f")).unwrap(), b"x");
+        // removing the link leaves the target alone
+        std::fs::remove_dir(&link).unwrap();
+        assert!(dir.join("f").exists());
+    }
 }
 
 struct Arg(String);

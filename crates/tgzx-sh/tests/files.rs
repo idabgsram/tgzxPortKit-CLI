@@ -92,7 +92,10 @@ fn siblings(t: &T) -> Vec<(PathBuf, PathBuf)> {
         for (j, o) in t.ws.iter().enumerate() {
             if i != j {
                 let a = w.join(format!("ws{j}"));
+                #[cfg(unix)]
                 std::os::unix::fs::symlink(format!("../ws{j}/tree"), &a).unwrap();
+                #[cfg(windows)]
+                std::os::windows::fs::symlink_dir(o.join("tree"), &a).unwrap();
                 al.push((a, o.join("tree")));
             }
         }

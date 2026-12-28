@@ -24,6 +24,10 @@ flate2 = "1"
 tar = { version = "0.4", default-features = false }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 
+# musl's own allocator is slow with many threads
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
 [dev-dependencies]
 zip = { version = "2", default-features = false, features = ["deflate"] }
 tempfile = "3"

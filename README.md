@@ -42,7 +42,31 @@ These words come up a lot in this README.
 
 ## Install
 
-You need Rust (a recent stable version, from <https://rustup.rs>) and git.
+### Download
+
+Get the zip for your computer from the
+[releases page](https://github.com/idabgsram/tgzxPortKit-CLI/releases/latest):
+
+| Your computer | File | Needs |
+| --- | --- | --- |
+| Windows, Intel or AMD | `tgzx-<version>-windows-x64.zip` | Windows 10 or newer, 64-bit |
+| Windows on ARM | `tgzx-<version>-windows-arm64.zip` | Windows 11 |
+| Linux, Intel or AMD | `tgzx-<version>-linux-x64.zip` | any 64-bit distribution |
+| Linux on ARM | `tgzx-<version>-linux-arm64.zip` | any 64-bit distribution |
+
+Unpack it and put `tgzx` (`tgzx.exe` on Windows) in a folder in your `PATH`. It is a
+single program with everything built in: no installer and no extra libraries. On Windows
+you do not need WSL, Cygwin, MSYS2 or the Visual C++ Redistributable, and no
+administrator rights. `SHA256SUMS.txt` on the releases page has the checksum
+of each zip.
+
+Some recipe scripts also use a few Java tools, see
+[External tools](#1-external-tools) below.
+
+### Build it yourself
+
+You need Rust (a recent stable version, from <https://rustup.rs>), git, a C compiler and
+`protoc` (on Debian/Ubuntu: `sudo apt install build-essential protobuf-compiler`).
 
 ```sh
 git clone https://github.com/idabgsram/tgzxPortKit-CLI.git tgzxPortKit-cli
@@ -56,6 +80,8 @@ install it with cargo:
 ```sh
 cargo install --path cli
 ```
+
+### First check
 
 Check that it works:
 
@@ -279,6 +305,7 @@ prebuilt apps) are left as they are.
 
 Requirements:
 
+- **Linux.** On Windows, use `DEVICE_REODEX=deodex` instead.
 - **qemu user-mode emulation.** The ROM's `dex2oat` is a phone program, so it runs through
   `qemu-aarch64`. Install it once: `sudo apt install qemu-user-static` on Debian/Ubuntu,
   `sudo dnf install qemu-user-static` on Fedora, `sudo pacman -S qemu-user-static` on Arch.
@@ -328,6 +355,28 @@ brotli files (`.new.dat.br`) instead, with no key.
 **Slots.** By default the zip does not name a slot. The updater finds out which slot the
 phone is running when you flash it, and writes that slot (or no slot on a non-A/B phone).
 A device recipe can name a fixed slot with `DEVICE_RELEASE_TARGET_SLOT=a` or `b`.
+
+**Your own texts in recovery.** While the zip is being flashed, the recovery shows a logo,
+a short notice and a last line. You can replace each of them with a plain text file in a
+folder called `updater_text`:
+
+| File | Replaces |
+| --- | --- |
+| `header.txt` | the TGZX logo at the top |
+| `notice.txt` | the lines under it ("WARNING: THIS ROM IS FREE ...") |
+| `footer.txt` | the last line, after "Flash done!" (for example `Visit example.org`) |
+
+A text without a file keeps its default. An empty file removes the text. Put the folder
+in one of these places. If the same file exists in more than one, the first in this list
+is used:
+
+1. `sources/<rom>/release/<device>/updater_text/`: this ROM on this device
+2. `sources/<rom>/release/updater_text/`: this ROM on every device
+3. `base_devices/sdk<N>/<device>/release/updater_text/`: every ROM on this device
+4. `common/global/release/updater_text/`: everything you build
+
+Keep lines short (about 45 characters) and use plain letters: many recoveries cut long
+lines and cannot show every symbol.
 
 Some device recipes ask for `super_zip` instead. Then the zip simply contains the output
 folder (images and super image) plus the files in the device recipe's
@@ -520,6 +569,10 @@ The new images do not fit in your phone's super partition. The number after
 - check that `DEVICE_SUPER_SIZE` in the device `config` matches your phone's real super
   partition size.
 
+**"names cannot be stored on this host filesystem"**
+Android treats `App` and `app` as two names; Windows usually does not. If a ROM
+has such a pair, `tgzx` stops and lists it; build that ROM on Linux.
+
 **"configuration not found"**
 `tgzx` could not find the ROM or device recipe. Check the names, and check that
 `--resources` (or `TGZX_RESOURCES`) points to your recipes folder.
@@ -533,6 +586,21 @@ Run that script alone with `tgzx sh` (see above) to see its full output. Make su
 ```sh
 cargo test --workspace
 ```
+
+Some tests need `mkfs.erofs` (`sudo apt install erofs-utils`).
+
+Every push to `main` is built and tested on Windows and Linux. When that passes, the
+commit messages since the last release decide whether there is a new one, and its number:
+
+| Commit message | New version (from 0.1.0) |
+| --- | --- |
+| `fix: ...` or `perf: ...` | 0.1.1 |
+| `feat: ...` | 0.2.0 |
+| `feat!: ...`, or a `BREAKING CHANGE:` line | 0.2.0 (from 1.0 on: 2.0.0) |
+| `docs: ...`, `test: ...` and others | no release |
+
+`tgzx --version` in a release shows that number. The number in `Cargo.toml` is only used
+for the first release and for programs you build yourself.
 
 ## License
 

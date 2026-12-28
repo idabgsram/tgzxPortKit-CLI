@@ -1,0 +1,116 @@
+# Builds and tests tgzx on every supported system. On main, when everything passes and the
+# commits since the last release call for a new version (see scripts/release.py), it also
+# makes the tag and the release.
+name: release
+
+on:
+  push:
+    branches: [main, "ci/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: python3 scripts/release.py test
+      - id: plan
+        run: python3 scripts/release.py plan notes.md | tee -a "$GITHUB_OUTPUT" && cat notes.md
+      - uses: actions/upload-artifact@v4
+        with: { name: notes, path: notes.md }
+
+  build:
+    needs: plan
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: windows-x64, os: windows-2022, target: x86_64-pc-windows-msvc }
+          - { name: windows-arm64, os: windows-11-arm, target: aarch64-pc-windows-msvc }
+    defaults:
+      run:
+        shell: bash
+    env:
+      # no shared C runtime: the program needs no other files
+      RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy musl-tools protobuf-compiler erofs-utils e2fsprogs android-sdk-libsparse-utils
+      - name: Tools (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          gh release download v29.3 -R protocolbuffers/protobuf -p 'protoc-*-win64.zip' -O "$RUNNER_TEMP/protoc.zip"
+          7z x -bso0 -o"$RUNNER_TEMP/protoc" "$RUNNER_TEMP/protoc.zip"
+          echo "PROTOC=$RUNNER_TEMP\\protoc\\bin\\protoc.exe" >> "$GITHUB_ENV"
+          # the x64 image starts with Java 8; tgzx needs 17 or newer
+          j="${JAVA_HOME_21_X64:-}"; [ -z "$j" ] || echo "$j\\bin" >> "$GITHUB_PATH"
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable && rustup target add ${{ matrix.target }}
+      - name: Version
+        run: |
+          py=python3; command -v python3 > /dev/null || py=python
+          $py scripts/release.py set ${{ needs.plan.outputs.version }}
+      - name: Build
+        run: cargo build --release --locked -p tgzx-cli
+      - name: Pack
+        run: |
+          d="tgzx-${{ needs.plan.outputs.version }}-${{ matrix.name }}"; mkdir -p "dist/$d"
+          exe=tgzx; [ "$RUNNER_OS" = Windows ] && exe=tgzx.exe
+          cp "target/${{ matrix.target }}/release/$exe" README.md LICENSE THIRD_PARTY.md "dist/$d/"
+          py=python3; command -v python3 > /dev/null || py=python
+          $py scripts/crate-licenses.py ${{ matrix.target }} > "dist/$d/LICENSES-crates.txt"
+          got=$("dist/$d/$exe" --version | tr -d '\r'); echo "$got"
+          [ "$got" = "tgzx ${{ needs.plan.outputs.version }}" ] || { echo "wrong version"; exit 1; }
+          if [ "$RUNNER_OS" = Windows ]; then
+            if grep -aqiE 'vcruntime[0-9]+|msvcp[0-9]+|api-ms-win-crt' "dist/$d/$exe"; then echo "needs the VC runtime"; exit 1; fi
+            (cd dist && 7z a -bso0 "$d.zip" "$d")
+          else
+            strip "dist/$d/$exe"
+            if readelf -lW "dist/$d/$exe" | grep -q INTERP; then echo "not static"; exit 1; fi
+            (cd dist && zip -qr "$d.zip" "$d")
+          fi
+          ls -l dist "dist/$d"
+      - uses: actions/upload-artifact@v4
+        with: { name: "zip-${{ matrix.name }}", path: "dist/*.zip", if-no-files-found: error }
+      - name: Test
+        run: cargo test --release --locked --workspace --no-fail-fast
+
+  release:
+    needs: [plan, build]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      V: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: dist, pattern: "zip-*", merge-multiple: true }
+      - uses: actions/download-artifact@v4
+        with: { name: notes }
+      - run: |
+          cd dist && sha256sum *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt
+          gh release create "v$V" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "tgzx $V" --notes-file ../notes.md *.zip SHA256SUMS.txt

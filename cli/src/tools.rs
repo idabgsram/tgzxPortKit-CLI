@@ -295,9 +295,10 @@ fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
     if src.is_dir() {
-        std::os::windows::fs::symlink_dir(src, dst)
+        tgzx_pipeline::scripts::link_dir(src, dst)
     } else {
-        std::os::windows::fs::symlink_file(src, dst)
+        // no symlinks without administrator rights or Developer Mode
+        std::os::windows::fs::symlink_file(src, dst).or_else(|_| std::fs::hard_link(src, dst)).or_else(|_| std::fs::copy(src, dst).map(drop))
     }
 }
 

@@ -7,6 +7,11 @@ mod sh;
 mod tools;
 mod utils;
 
+/// The static Linux build: musl's own allocator is slow with many threads.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(name = "tgzx", version, about = "Android ROM porting toolkit")]
 struct Cli {
