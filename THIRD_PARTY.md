@@ -42,6 +42,12 @@ Used by: `crates/tgzx-fs/src/zucchini/`. License: BSD-3-Clause, same text as abo
 Used by: `crates/tgzx-fs/src/payload/` (`update_metadata.proto`, payload and verity layout).
 License: Apache-2.0, `Copyright (C) 2010 The Android Open Source Project`. Full text below.
 
+## Android test key (Android `platform/build`)
+
+Used by: `crates/tgzx-sign/src/signers/testkey/` (the public test key and its certificate) and
+`ota.rs` next to it (layout of the zip signature, from `signapk`). License: Apache-2.0,
+`Copyright (C) 2008 The Android Open Source Project`. Full text below.
+
 ## AVB (Android `external/avb`)
 
 Used by: `crates/tgzx-sign/src/signers/avb/` (vbmeta structure layouts). libavb: MIT,

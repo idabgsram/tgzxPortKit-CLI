@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+sha1 = { version = "0.10", features = ["oid"] }
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 rcgen = { version = "0.13", features = ["pem"] }
@@ -13,7 +14,7 @@ rsa = { version = "0.9", features = ["pem", "sha2"] }
 rand = "0.8"
 time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
 cms = { version = "0.2", features = ["builder"] }
-der = { version = "0.7", features = ["alloc", "oid"] }
+der = { version = "0.7", features = ["alloc", "oid", "pem"] }
 x509-cert = { version = "0.2", features = ["pem"] }
 const-oid = { version = "0.9", features = ["db"] }
 spki = "0.7"

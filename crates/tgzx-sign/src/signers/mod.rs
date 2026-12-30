@@ -2,9 +2,9 @@
 //! actually attach signatures to outputs.
 //!
 //! Currently:
-//!   * `jar_v1` — META-INF MANIFEST.MF / .SF / .RSA scheme. Required
-//!     by Android recovery to flash a sideload OTA zip, also accepted
-//!     by `jarsigner -verify` on the host. RSA-SHA256 only for now.
+//!   * `jar_v1` — META-INF MANIFEST.MF / .SF / .RSA scheme, accepted
+//!     by `jarsigner -verify` on the host. Recoveries do not read it. RSA-SHA256 only for now.
+//!   * `ota` — whole-file signature of a flashable zip, the one recoveries check.
 //!
 //! Planned:
 //!   * `apk_v2_v3` — APK Signature Scheme v2/v3 (block before central
@@ -15,3 +15,4 @@
 pub mod apk_v2;
 pub mod avb;
 pub mod jar_v1;
+pub mod ota;

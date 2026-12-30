@@ -14,9 +14,11 @@
 
 use num_bigint::{BigUint, ToBigInt};
 use num_traits::{One, Zero};
-use rsa::pkcs8::DecodePrivateKey;
+use rsa::pkcs1::DecodeRsaPrivateKey;
+use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use rsa::traits::PublicKeyParts;
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
+use sha2::Sha256;
 
 /// Pack an RSA public key into the AVB on-disk format.
 pub fn pack_rsa_pubkey(public: &RsaPublicKey) -> Result<Vec<u8>, String> {
@@ -66,13 +68,49 @@ pub fn pack_rsa_pubkey(public: &RsaPublicKey) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Convenience — parse a PKCS#8 PEM private key, take its pubkey,
-/// pack it. Matches our keystore's private_pem format.
-pub fn pack_from_pkcs8_pem(pem: &str) -> Result<Vec<u8>, String> {
-    let priv_key = RsaPrivateKey::from_pkcs8_pem(pem)
-        .map_err(|e| format!("rsa key parse: {e}"))?;
-    let public = RsaPublicKey::from(&priv_key);
-    pack_rsa_pubkey(&public)
+/// The RSA key that signs vbmeta images.
+pub struct AvbKey(RsaPrivateKey);
+
+impl AvbKey {
+    /// From PEM text (PKCS#8, or the older `RSA PRIVATE KEY` of AOSP's test keys). libavb
+    /// knows keys of 2048, 4096 and 8192 bits.
+    pub fn from_pem(pem: &str) -> Result<Self, String> {
+        let k = RsaPrivateKey::from_pkcs8_pem(pem)
+            .or_else(|_| RsaPrivateKey::from_pkcs1_pem(pem))
+            .map_err(|_| "not an RSA private key in PEM format".to_string())?;
+        match k.n().bits() {
+            2048 | 4096 | 8192 => Ok(Self(k)),
+            n => Err(format!("RSA key of {n} bits: AVB needs 2048, 4096 or 8192")),
+        }
+    }
+
+    /// A new key, as PKCS#8 PEM text.
+    pub fn generate_pem(bits: usize) -> Result<String, String> {
+        let k = RsaPrivateKey::new(&mut rand::rngs::OsRng, bits).map_err(|e| format!("making an RSA key: {e}"))?;
+        Ok(k.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).map_err(|e| format!("writing the RSA key: {e}"))?.to_string())
+    }
+
+    pub fn bits(&self) -> usize {
+        self.0.n().bits()
+    }
+
+    /// The public key as it is stored in a vbmeta image and flashed as `avb_custom_key`.
+    pub fn public(&self) -> Result<Vec<u8>, String> {
+        pack_rsa_pubkey(&RsaPublicKey::from(&self.0))
+    }
+
+    /// PKCS#1 v1.5 signature of a SHA-256 digest.
+    pub(crate) fn sign(&self, digest: &[u8]) -> Result<Vec<u8>, String> {
+        self.0.sign(Pkcs1v15Sign::new::<Sha256>(), digest).map_err(|e| format!("signing: {e}"))
+    }
+}
+
+/// The RSA key of a packed public key.
+pub(crate) fn unpack_public(packed: &[u8]) -> Result<RsaPublicKey, String> {
+    let bad = || "damaged public key".to_string();
+    let bits = u32::from_be_bytes(packed.get(..4).ok_or_else(bad)?.try_into().unwrap()) as usize;
+    let n = packed.get(8..8 + bits / 8).ok_or_else(bad)?;
+    RsaPublicKey::new_with_max_size(rsa::BigUint::from_bytes_be(n), rsa::BigUint::from(65537u32), 8192).map_err(|_| bad())
 }
 
 fn be_pad(bytes: &[u8], target_len: usize) -> Vec<u8> {
@@ -117,22 +155,14 @@ fn extended_gcd(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::{generate_keypair, GenerateArgs};
 
     #[test]
-    fn pack_rsa2048_pubkey_shape() {
-        let key = generate_keypair(&GenerateArgs {
-            name: "avb-test".into(),
-            key_type: "rsa".into(),
-            common_name: "avb test".into(),
-            organisation: "".into(),
-            country: "".into(),
-            validity_days: 30,
-        })
-        .unwrap();
-        let packed = pack_from_pkcs8_pem(&key.private_pem).unwrap();
-        // 4 (key_num_bits) + 4 (n0inv) + 256 (N) + 256 (RR) for RSA-2048
-        assert_eq!(packed.len(), 520);
-        assert_eq!(&packed[..4], &2048u32.to_be_bytes());
+    fn packed_key_has_the_right_shape_and_unpacks() {
+        let k = AvbKey::from_pem(&AvbKey::generate_pem(2048).unwrap()).unwrap();
+        let p = k.public().unwrap();
+        assert_eq!(p.len(), 8 + 2 * 256);
+        assert_eq!(p[..4], 2048u32.to_be_bytes());
+        assert_eq!(unpack_public(&p).unwrap().n(), k.0.n());
+        assert!(AvbKey::from_pem("x").is_err());
     }
 }
