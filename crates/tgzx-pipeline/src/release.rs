@@ -8,6 +8,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+use tgzx_sign::signers::ota::{self, OtaKey};
+
 use crate::config::{list, read_config};
 use crate::images::SUPER_RESERVE;
 use crate::scripts::{ordered, run_post_build};
@@ -312,6 +314,10 @@ pub struct FinishOptions {
     /// Raw 32-byte key for `tbp` new data, written into the zip's copy of the updater.
     /// Only read when a dynamic zip uses `tbp`.
     pub tbp_key: Option<PathBuf>,
+    /// Signed vbmeta images (name, file) that belong to the partition images.
+    pub vbmeta: Vec<(String, PathBuf)>,
+    /// Signs the finished zips.
+    pub ota_key: Option<OtaKey>,
 }
 
 #[derive(Debug, Default)]
@@ -786,6 +792,8 @@ pub struct PartialOptions {
     pub fmt: NewData,
     /// update-binary template (our updater; the tbp key goes into the zip's copy).
     pub updater: PathBuf,
+    /// Signs the finished zip.
+    pub ota_key: Option<OtaKey>,
 }
 
 /// Updater script of a partial zip: banner and model check, then per partition a size
@@ -854,7 +862,7 @@ pub fn partial_zip(o: &PartialOptions, zip: &Path, stage: &Path) -> PResult<()> 
     io(&ub, std::fs::write(&ub, bin))?;
     let us = stage.join("META-INF/com/google/android/updater-script");
     io(&us, std::fs::write(&us, partial_updater_script(o, &sizes)))?;
-    zip_dir(stage, zip)?;
+    zip_dir(stage, zip, o.ota_key.as_ref())?;
     io(stage, std::fs::remove_dir_all(stage))?;
     Ok(())
 }
@@ -885,7 +893,8 @@ pub fn is_precompressed(name: &str) -> bool {
 /// inside `dir`. Directories get their own entries; files are deflated, except those that
 /// are compressed already ([`is_precompressed`]), which are stored. ZIP64 fields are only
 /// written for files of 4 GiB and more: older recoveries (SDK 27-29) refuse ZIP64 entries.
-pub fn zip_dir(dir: &Path, zip: &Path) -> PResult<()> {
+/// With `key` the zip gets a whole-file signature that recoveries can check.
+pub fn zip_dir(dir: &Path, zip: &Path, key: Option<&OtaKey>) -> PResult<()> {
     let tmp = zip.with_extension("zip.part");
     let f = BufWriter::new(io(&tmp, File::create(&tmp))?);
     let mut w = zip::ZipWriter::new(f);
@@ -901,6 +910,9 @@ pub fn zip_dir(dir: &Path, zip: &Path) -> PResult<()> {
                 continue;
             }
             let rel = p.strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/");
+            if key.is_some() && rel == ota::OTACERT {
+                continue;
+            }
             if io(&p, std::fs::metadata(&p))?.is_dir() {
                 w.add_directory(format!("{rel}/"), opt).map_err(zerr)?;
                 stack.push(p);
@@ -913,7 +925,15 @@ pub fn zip_dir(dir: &Path, zip: &Path) -> PResult<()> {
             }
         }
     }
+    // a certificate from the recipe's files stays only when nothing is signed here
+    if let Some(k) = key {
+        w.start_file(ota::OTACERT, opt).map_err(zerr)?;
+        io(&tmp, w.write_all(k.cert_pem().as_bytes()))?;
+    }
     w.finish().map_err(zerr)?.flush().map_err(|err| PError::Io { path: tmp.clone(), err })?;
+    if let Some(k) = key {
+        ota::sign(&tmp, k).map_err(|e| PError::Config(format!("signing {}: {e}", zip.display())))?;
+    }
     io(zip, std::fs::rename(&tmp, zip))?;
     Ok(())
 }
@@ -933,6 +953,24 @@ fn zip_extras(dir: &Path, package: &str, stage: &Path) -> PResult<Vec<(String, S
     copy_contents(&images, stage)?;
     let cfg = read_config(&dir.join("release").join(package).join("config"))?;
     Ok(cfg.into_iter().collect())
+}
+
+/// Adds the signed vbmeta images to the raw files of a zip, in place of vbmeta images the
+/// recipe ships. The other raw files must be the ones the vbmeta images were made for.
+fn add_vbmeta(raw: &mut Vec<(String, String)>, stage: &Path, vbmeta: &[(String, PathBuf)]) -> PResult<()> {
+    if vbmeta.is_empty() {
+        return Ok(());
+    }
+    let base = |p: &str| if has_slot_suffix(p) { p[..p.len() - 2].to_string() } else { p.to_string() };
+    raw.retain(|(_, part)| !vbmeta.iter().any(|(n, _)| *n == base(part)));
+    let files = raw.iter().map(|(f, part)| (base(part), stage.join(f))).filter(|(_, f)| f.is_file()).collect();
+    crate::avb::verify(vbmeta, &files).map_err(|e| PError::Avb(format!("{e} (an image of the zip that is not the phone's own belongs in DEVICE_AVB_IMAGES)")))?;
+    for (n, f) in vbmeta {
+        let name = format!("{n}.img");
+        io(f, std::fs::copy(f, stage.join(&name)))?;
+        raw.push((name, n.clone()));
+    }
+    Ok(())
 }
 
 /// `DEVICE_RELEASE_NEW_DATA_FORMAT` (`tbp` when unset) with its key.
@@ -992,6 +1030,7 @@ fn dynamic_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &F
     let mut extras = dynamic_zip_extras(&r.device_dir, &stage)?;
     // the source recipe keeps its extras for this device in release/<device>/dynamic_zip
     extras.extend(dynamic_zip_extras(&r.source_dir.join("release").join(&r.device), &stage)?);
+    add_vbmeta(&mut extras, &stage, &o.vbmeta)?;
     let models: Vec<String> = r
         .device_cfg
         .get("DEVICE_ASSERT_MODEL")
@@ -1005,7 +1044,7 @@ fn dynamic_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &F
     let ol = stage.join("dynamic_partitions_op_list");
     io(&ol, std::fs::write(&ol, op_list(&parts, super_size, slot)))?;
     let zip = out.join(format!("{}_ota.zip", o.project));
-    zip_dir(&stage, &zip)?;
+    zip_dir(&stage, &zip, o.ota_key.as_ref())?;
     io(&stage, std::fs::remove_dir_all(&stage))?;
     let desc = match &fmt {
         NewData::Br => "br".to_string(),
@@ -1057,6 +1096,7 @@ fn flat_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &Fini
     }
     raw.extend(zip_extras(&r.device_dir, "flat_zip", &stage)?);
     raw.extend(zip_extras(&r.source_dir.join("release").join(&r.device), "flat_zip", &stage)?);
+    add_vbmeta(&mut raw, &stage, &o.vbmeta)?;
     let f = FlatScript {
         devices: csv(r, "DEVICE_ASSERT_DEVICE"),
         models: csv(r, "DEVICE_ASSERT_MODEL"),
@@ -1076,7 +1116,7 @@ fn flat_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: &Fini
     io(&us, std::fs::create_dir_all(us.parent().unwrap()))?;
     io(&us, std::fs::write(&us, flat_updater_script(&f)))?;
     let zip = out.join(format!("{}_flat.zip", o.project));
-    zip_dir(&stage, &zip)?;
+    zip_dir(&stage, &zip, o.ota_key.as_ref())?;
     io(&stage, std::fs::remove_dir_all(&stage))?;
     let desc = match &fmt {
         NewData::Br => "br".to_string(),
@@ -1091,7 +1131,7 @@ fn super_zip(r: &Recipe, out: &Path, o: &FinishOptions) -> PResult<PathBuf> {
         copy_contents(&extra, out)?;
     }
     let zip = out.join(format!("{}.zip", o.project));
-    zip_dir(out, &zip)?;
+    zip_dir(out, &zip, o.ota_key.as_ref())?;
     Ok(zip)
 }
 

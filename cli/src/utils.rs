@@ -29,6 +29,41 @@ pub enum UtilsCommand {
         #[arg(long = "partition")]
         partitions: Vec<String>,
     },
+    /// Check SELinux policy files (.cil) as one policy, the way `secilc` on the phone does.
+    /// Give them in init's order: plat, mapping, system_ext, product, vendor, odm
+    Sepolicy {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Follow the rules of this Android release: its SDK version, for example 34 or 36.1
+        /// (default: the newest one)
+        #[arg(long)]
+        sdk: Option<tgzx_sepolicy::Sdk>,
+    },
+    /// Show the verified boot data of a vbmeta image, or of a partition image with an AVB footer
+    AvbInfo { file: PathBuf },
+    /// Check signed vbmeta images, and the partition images they describe: signature, digest,
+    /// hash tree and FEC data. Give images as NAME=FILE; a name starting with vbmeta is a
+    /// vbmeta image
+    AvbVerify {
+        #[arg(required = true, value_name = "NAME=FILE")]
+        images: Vec<String>,
+    },
+    /// Sign a flashable zip in place for the recovery's signature check (replaces the
+    /// signature it has)
+    ZipSign {
+        zip: PathBuf,
+        /// Key file, or `testkey` (default: $TGZX_OTA_KEY, else your own key, else testkey)
+        #[arg(long, value_name = "KEY")]
+        ota_key: Option<String>,
+    },
+    /// Check the signature of a flashable zip the way a recovery does
+    ZipVerify {
+        zip: PathBuf,
+        /// Certificate (.x509.pem) the recovery trusts (default: the one inside the signature,
+        /// which only shows that the zip is unchanged)
+        #[arg(long)]
+        cert: Option<PathBuf>,
+    },
     /// Extract partitions from a raw or sparse super image
     Lpunpack {
         super_img: PathBuf,
@@ -121,6 +156,27 @@ pub fn run(cmd: UtilsCommand, json_out: bool) -> Result<()> {
     match cmd {
         UtilsCommand::Info { file } => info(&file, json_out),
         UtilsCommand::Extract { file, outdir, partitions } => extract(&file, &outdir, &partitions, json_out),
+        UtilsCommand::Sepolicy { files, sdk } => sepolicy(&files, sdk, json_out),
+        UtilsCommand::AvbInfo { file } => avb_info(&file, json_out),
+        UtilsCommand::AvbVerify { images } => avb_verify(&images, json_out),
+        UtilsCommand::ZipSign { zip, ota_key } => {
+            let k = crate::key::ota_key(ota_key)?.ok_or_else(|| anyhow!("no key: `none` signs nothing"))?;
+            tgzx_sign::signers::ota::sign(&zip, &k).map_err(|e| anyhow!("{}: {e}", zip.display()))?;
+            if !json_out {
+                println!("{}: signed with key {}", zip.display(), k.name());
+                return Ok(());
+            }
+            done(json_out, json!({ "zip": zip, "key": k.name() }))
+        }
+        UtilsCommand::ZipVerify { zip, cert } => {
+            let pem = cert.map(|c| std::fs::read_to_string(&c).map_err(|e| anyhow!("{}: {e}", c.display()))).transpose()?;
+            let s = tgzx_sign::signers::ota::verify(&zip, pem.as_deref()).map_err(|e| anyhow!("{}: {e}", zip.display()))?;
+            if !json_out {
+                println!("{}: signature is right, key {}, {}", zip.display(), s.key, s.hash.name());
+                return Ok(());
+            }
+            done(json_out, json!({ "zip": zip, "key": s.key, "testkey": s.testkey, "hash": s.hash.name() }))
+        }
         UtilsCommand::Lpunpack { super_img, outdir, partitions } => lpunpack(&super_img, &outdir, &partitions, json_out),
         UtilsCommand::Lpmake(a) => lpmake(a, json_out),
         UtilsCommand::Simg2img { input, output } => {
@@ -588,6 +644,88 @@ fn extract(file: &Path, outdir: &Path, only: &[String], json_out: bool) -> Resul
 }
 
 // ── lp ──────────────────────────────────────────────────────────────────────
+
+fn avb_info(file: &Path, json_out: bool) -> Result<()> {
+    use tgzx_sign::signers::avb::{footer, Descriptor, VbMeta};
+    let ft = footer(file).map_err(|e| anyhow!(e))?;
+    let mut f = std::fs::File::open(file).with_context(|| file.display().to_string())?;
+    let (at, len) = ft.map_or((0, 1 << 20), |f| (f.vbmeta_offset, f.vbmeta_size.min(1 << 20)));
+    let mut data = Vec::new();
+    std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(at))?;
+    std::io::Read::read_to_end(&mut std::io::Read::take(f, len), &mut data)?;
+    let v = VbMeta::parse(&data).map_err(|e| anyhow!("{}: {e}", file.display()))?;
+    let state = match VbMeta::verify(&data) {
+        _ if v.algorithm == 0 => "not signed".to_string(),
+        Ok(_) => "signature ok".into(),
+        Err(e) => e,
+    };
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let key = |k: &[u8]| if k.is_empty() { "none".into() } else { tgzx_pipeline::avb::fingerprint(k) };
+    let lines: Vec<(String, String, String)> = v
+        .descriptors
+        .iter()
+        .map(|d| match d {
+            Descriptor::Property { key, value } => ("property".into(), key.clone(), String::from_utf8_lossy(value).into_owned()),
+            Descriptor::Hashtree(h) => ("hashtree".into(), h.partition.clone(), format!("{} bytes, root {}, FEC {} bytes", h.image_size, hex(&h.root), h.fec_size)),
+            Descriptor::Hash(h) => ("hash".into(), h.partition.clone(), format!("{} bytes, digest {}", h.image_size, hex(&h.digest))),
+            Descriptor::Cmdline { flags, text } => ("cmdline".into(), flags.to_string(), text.clone()),
+            Descriptor::Chain(c) => ("chain".into(), c.partition.clone(), format!("rollback location {}, key {}", c.rollback_location, key(&c.public_key))),
+            Descriptor::Other { tag, data } => ("unknown".into(), tag.to_string(), format!("{} bytes", data.len())),
+        })
+        .collect();
+    if json_out {
+        let d: Vec<_> = lines.iter().map(|(k, n, t)| json!({ "kind": k, "name": n, "value": t })).collect();
+        println!("{}", json!({ "state": state, "algorithm": v.algorithm, "key": key(&v.public_key), "flags": v.flags, "rollback_index": v.rollback_index, "rollback_location": v.rollback_location, "release": v.release, "descriptors": d }));
+        return Ok(());
+    }
+    println!("{state}, algorithm {}, key {}, made by {}", v.algorithm, key(&v.public_key), v.release);
+    println!("flags {}, rollback index {} at {}", v.flags, v.rollback_index, v.rollback_location);
+    lines.iter().for_each(|(k, n, t)| println!("{k:9} {n}: {t}"));
+    Ok(())
+}
+
+fn avb_verify(images: &[String], json_out: bool) -> Result<()> {
+    let mut all = std::collections::BTreeMap::new();
+    for i in images {
+        let (n, f) = i.split_once('=').ok_or_else(|| anyhow!("{i}: expected NAME=FILE"))?;
+        all.insert(n.to_string(), PathBuf::from(f));
+    }
+    let vbmeta: Vec<_> = all.iter().filter(|(n, _)| n.starts_with("vbmeta")).map(|(n, f)| (n.clone(), f.clone())).collect();
+    if vbmeta.is_empty() {
+        bail!("no vbmeta image given (vbmeta=FILE)");
+    }
+    let (done, open) = tgzx_pipeline::avb::verify(&vbmeta, &all)?;
+    if json_out {
+        println!("{}", json!({ "ok": true, "checked": done, "not_checked": open }));
+    } else {
+        println!("ok: {}", done.join(", "));
+        if !open.is_empty() {
+            println!("not given, not checked: {}", open.join(", "));
+        }
+    }
+    Ok(())
+}
+
+fn sepolicy(files: &[PathBuf], sdk: Option<tgzx_sepolicy::Sdk>, json_out: bool) -> Result<()> {
+    let mut texts = Vec::new();
+    for f in files {
+        texts.push(String::from_utf8_lossy(&std::fs::read(f).with_context(|| f.display().to_string())?).into_owned());
+    }
+    let src: Vec<_> = files.iter().zip(&texts).map(|(f, text)| tgzx_sepolicy::Source { name: f.display().to_string(), text }).collect();
+    let r = tgzx_sepolicy::check(&src, sdk.unwrap_or(tgzx_sepolicy::Sdk::NEWEST));
+    let list = |v: &[tgzx_sepolicy::Problem]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+    if json_out {
+        println!("{}", json!({ "ok": r.ok(), "types": r.types, "attributes": r.attributes, "rules": r.rules, "errors": list(&r.errors), "unsupported": list(&r.unsupported) }));
+    } else {
+        list(&r.errors).iter().for_each(|e| println!("{e}"));
+        list(&r.unsupported).iter().for_each(|e| println!("not checked: {e}"));
+        println!("{} types, {} attributes, {} allow rules", r.types, r.attributes, r.rules);
+    }
+    if !r.errors.is_empty() {
+        bail!("the policy has {} errors", r.errors.len());
+    }
+    Ok(())
+}
 
 fn lpunpack(sup: &Path, outdir: &Path, only: &[String], json_out: bool) -> Result<()> {
     let names = if only.is_empty() {

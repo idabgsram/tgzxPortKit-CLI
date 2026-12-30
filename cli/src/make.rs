@@ -34,6 +34,16 @@ pub struct MakeArgs {
     /// create it with `tgzx key init`)
     #[arg(long)]
     tbp_key: Option<PathBuf>,
+    /// RSA key (PEM) that signs the vbmeta images of a device with DEVICE_AVB=true (default:
+    /// $TGZX_AVB_KEY, else ~/.config/tgzx/avb.pem; create it with `tgzx key avb-init`)
+    #[arg(long)]
+    avb_key: Option<PathBuf>,
+    /// Key that signs the zip for the recovery's signature check: an RSA key (PEM or .pk8, with
+    /// NAME.x509.pem next to it), `testkey` (Android's public one) or `none` (default:
+    /// $TGZX_OTA_KEY, else ~/.config/tgzx/ota.pem when it exists, else testkey; create your
+    /// own with `tgzx key ota-init`)
+    #[arg(long, value_name = "KEY")]
+    ota_key: Option<String>,
     /// adb public key put in the boot ramdisk of debug builds, so adb is authorized from the
     /// first boot (default: $TGZX_ADB_KEYS, else ~/.android/adbkey.pub when it exists)
     #[arg(long)]
@@ -74,6 +84,8 @@ pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
         tools: tools.clone(),
         keep_work: a.keep_work,
         tbp_key,
+        avb_key: a.avb_key.or_else(tgzx_pipeline::avb::default_avb_key_path),
+        ota_key: crate::key::ota_key(a.ota_key)?,
         adb_keys,
         reodex,
     };
@@ -92,6 +104,9 @@ pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
             "post_build_scripts": rep.post_scripts,
             "packages": rep.packages,
             "new_data": rep.new_data,
+            "vbmeta": rep.vbmeta.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
+            "avb_key": rep.avb_key,
+            "ota_key": rep.ota_key,
             "warnings": rep.warnings,
             "reodex": rep.reodex.as_ref().map(|x| json!({
                 "mode": x.mode.name(),
@@ -111,11 +126,20 @@ pub fn run(a: MakeArgs, json_out: bool) -> Result<()> {
         for (p, img) in &rep.images {
             println!("{p}: {}", img.display());
         }
+        for (n, f) in &rep.vbmeta {
+            println!("{n}: {}", f.display());
+        }
+        if let Some(k) = &rep.avb_key {
+            println!("vbmeta signed with key {k}");
+        }
         if let Some(s) = &rep.super_img {
             println!("super: {}", s.display());
         }
         for z in &rep.packages {
             println!("package: {}", z.display());
+        }
+        if let Some(k) = &rep.ota_key {
+            println!("zip signed with key {k}");
         }
         if let Some(x) = &rep.reodex {
             println!("{}", x.summary());

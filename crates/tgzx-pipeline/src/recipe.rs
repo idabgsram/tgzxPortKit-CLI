@@ -66,6 +66,8 @@ pub struct Inputs {
     /// `DEVICE_BOOT_IMAGE`: the target's boot image (its ramdisk is edited, its kernel and
     /// cmdline may be replaced; written as `boot.img`).
     pub boot_target: Option<PathBuf>,
+    /// `DEVICE_AVB_VBMETA` and `DEVICE_AVB_IMAGES` of a build with `DEVICE_AVB=true`.
+    pub avb: BTreeMap<String, PathBuf>,
     /// `SOURCE_BOOT_IMAGE`: the source's boot image, whose ramdisk recipes read.
     pub boot_source: Option<PathBuf>,
     pub warnings: Vec<String>,
@@ -170,6 +172,14 @@ pub fn load(resources: &Path, rom: &str, device: &str, build_type: &str, inputs_
     }
     if let Some(b) = device_cfg.get("DEVICE_BOOT_IMAGE").filter(|b| !b.is_empty()) {
         inp.boot_target = Some(tfinder.find(b)?.ok_or_else(|| PError::Input(format!("target boot image {b} (DEVICE_BOOT_IMAGE) not found for {device}")))?);
+    }
+    if is_true(&device_cfg, "DEVICE_AVB") {
+        for key in ["DEVICE_AVB_VBMETA", "DEVICE_AVB_IMAGES"] {
+            for p in list(&device_cfg, key) {
+                let f = tfinder.find(&p)?.ok_or_else(|| PError::Input(format!("image {p} ({key}) not found for {device}")))?;
+                inp.avb.insert(p, f);
+            }
+        }
     }
     for p in &inp.use_ {
         if !inp.target.contains_key(p) {

@@ -239,6 +239,8 @@ fn opts(t: &Path) -> FinishOptions {
         date: "05/12/2026".into(),
         project: "rom_dev_release".into(),
         tbp_key: Some(key_dir(t)),
+        vbmeta: vec![],
+        ota_key: None,
     }
 }
 
@@ -722,6 +724,7 @@ fn partial_opts(t: &Path, fmt: NewData) -> (PartialOptions, PathBuf) {
         parts: vec![("vendor".into(), img.clone())],
         fmt,
         updater: tpl,
+        ota_key: None,
     };
     (o, img)
 }
@@ -799,4 +802,45 @@ fn partial_zip_br_and_no_slot() {
     assert!(us.contains("ui_print(\"Checking vendor of the current slot (\" + get_slot_suffix() + \")...\");"), "{us}");
     assert!(!us.contains("vendor_b") && !us.contains("slot_suffix\")"), "{us}");
     assert_eq!(zip_read(&z, "META-INF/com/google/android/update-binary"), updater_template());
+}
+
+#[test]
+fn a_zip_is_signed_and_carries_the_certificate() {
+    use tgzx_sign::signers::ota::{verify, OtaKey, OTACERT};
+    let t = tempfile::tempdir().unwrap();
+    let (mut o, _) = partial_opts(t.path(), NewData::Tbp { key: KEY });
+    o.ota_key = Some(OtaKey::testkey());
+    let z = t.path().join("vendor_b.zip");
+    partial_zip(&o, &z, &t.path().join("stage")).unwrap();
+    assert!(verify(&z, None).unwrap().testkey);
+    assert_eq!(zip_read(&z, OTACERT), OtaKey::testkey().cert_pem().as_bytes());
+    // a certificate that is in the files already does not end up in the zip twice
+    let d = t.path().join("files");
+    std::fs::create_dir_all(d.join("META-INF/com/android")).unwrap();
+    std::fs::write(d.join(OTACERT), "old").unwrap();
+    tgzx_pipeline::release::zip_dir(&d, &z, o.ota_key.as_ref()).unwrap();
+    assert_eq!(zip_names(&z).iter().filter(|n| *n == OTACERT).count(), 1);
+    assert_ne!(zip_read(&z, OTACERT), b"old");
+}
+
+#[test]
+fn the_key_for_zips_is_chosen() {
+    use tgzx_pipeline::zipsign::{cert_path, init_ota_key, ota_key};
+    let t = tempfile::tempdir().unwrap();
+    let own = t.path().join("cfg/ota.pem");
+    assert!(ota_key(None, Some(&own)).unwrap().unwrap().is_testkey());
+    let name = init_ota_key(&own, false).unwrap();
+    assert!(init_ota_key(&own, false).unwrap_err().to_string().contains("exists"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&own).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(ota_key(None, Some(&own)).unwrap().unwrap().name(), name);
+    assert_eq!(ota_key(Some(own.to_str().unwrap()), None).unwrap().unwrap().name(), name);
+    assert!(ota_key(Some("testkey"), Some(&own)).unwrap().unwrap().is_testkey());
+    assert!(ota_key(Some("none"), Some(&own)).unwrap().is_none());
+    // an own key that is not complete is an error, not a silent change to the test key
+    std::fs::remove_file(cert_path(&own)).unwrap();
+    assert!(ota_key(None, Some(&own)).is_err());
 }

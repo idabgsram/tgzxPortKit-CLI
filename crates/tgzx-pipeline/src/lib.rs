@@ -1,5 +1,6 @@
 //! `tgzx make`: builds a ROM for a target device from a source ROM recipe and a device recipe.
 
+pub mod avb;
 pub mod config;
 pub mod firmware;
 pub mod images;
@@ -8,10 +9,12 @@ pub mod recipe;
 pub mod release;
 pub mod reodex;
 pub mod scripts;
+pub mod selinux;
 pub mod shellzip;
 pub mod stage;
 pub mod tbp;
 pub mod updater_text;
+pub mod zipsign;
 
 pub use recipe::{load, Inputs, Recipe};
 
@@ -31,6 +34,9 @@ pub enum PError {
     /// The SELinux policy does not compile.
     #[error("SELinux: {0}")]
     Selinux(String),
+    /// The verified boot data cannot be made or does not check out.
+    #[error("AVB: {0}")]
+    Avb(String),
     /// The reodex stage cannot run or made files that do not check out.
     #[error("reodex: {0}")]
     Reodex(String),

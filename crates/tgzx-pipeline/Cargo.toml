@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 tgzx-fs = { path = "../tgzx-fs" }
 tgzx-workspace = { path = "../tgzx-workspace" }
+tgzx-sepolicy = { path = "../tgzx-sepolicy" }
+tgzx-sign = { path = "../tgzx-sign" }
 tgzx-sh = { path = "../tgzx-sh" }
 thiserror = "2"
 brotli = "7"

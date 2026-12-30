@@ -1,4 +1,4 @@
-//! SELinux check, partition images and the super image.
+//! VINTF check, partition images and the super image.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,19 +8,13 @@ use tgzx_fs::bootimg::BootImage;
 use tgzx_fs::cpio::{mtk_split, mtk_wrap, read_ramdisk, write_ramdisk};
 use tgzx_workspace::{build_erofs, build_ext4, workspace_to_cpio, Workspace};
 
-use crate::config::{is_true, parse_config};
+use crate::config::is_true;
 use crate::scripts::ordered;
 use crate::stage::{Layout, RAMDISK};
 use crate::{io, Inputs, PError, PResult, Recipe};
 
 /// Space the old engine adds to the super contents for metadata and alignment.
 pub const SUPER_RESERVE: u64 = 80_879_616;
-
-/// `secilc` on PATH, if any.
-pub fn find_secilc() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join("secilc")).find(|p| p.is_file())
-}
 
 /// VINTF manifests and compatibility matrices of the build workspaces (`etc/vintf/*.xml`,
 /// also below `system/` for system-as-root trees) must be well-formed XML: a broken device
@@ -44,98 +38,6 @@ pub fn check_vintf(l: &Layout, parts: &[String]) -> PResult<usize> {
         }
     }
     Ok(n)
-}
-
-/// `ro.vendor.build.version.sdk` of the vendor build workspace, if there is one.
-pub fn vendor_sdk(l: &Layout) -> Option<u32> {
-    let t = std::fs::read_to_string(Layout::tree(&l.build("vendor")).join("build.prop")).ok()?;
-    parse_config(&t).get("ro.vendor.build.version.sdk")?.parse().ok()
-}
-
-/// Platform policy version the vendor was built against (`28.0`, ...): the vendor's
-/// `plat_sepolicy_vers.txt`, else `ro.vendor.build.version.sdk`.0.
-pub fn vendor_policy_version(l: &Layout) -> Option<String> {
-    let t = Layout::tree(&l.build("vendor")).join("etc/selinux/plat_sepolicy_vers.txt");
-    if let Some(v) = std::fs::read_to_string(t).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
-        return Some(v);
-    }
-    vendor_sdk(l).map(|n| format!("{n}.0"))
-}
-
-/// Compiles the platform, vendor and partition policies together like the old engine
-/// (`secilc -m -M true -G -N -c 30`). The files are copied to `logs/selinux/`. Without
-/// `secilc` the check is skipped and a warning returned. The platform policy is read from
-/// `system/etc/selinux` (system-as-root image) or `etc/selinux` (legacy system image);
-/// a partition's own policy is `<p>_sepolicy.cil`, or `nonplat_sepolicy.cil` for an 8.x
-/// vendor. Copied (`SOURCE_COPY_IMAGE`) and created (`SOURCE_CREATE_IMAGE`) partitions add
-/// their policy and their mapping file, used (`DEVICE_USE_IMAGE`) partitions their policy.
-pub fn selinux_check(inp: &Inputs, l: &Layout, logs: &Path, secilc: Option<&Path>) -> PResult<Option<String>> {
-    let ver = vendor_policy_version(l).unwrap_or_else(|| "0.0".into());
-    let sys = Layout::tree(&l.build("system"));
-    let sys_se = if sys.join("system/etc/selinux/plat_sepolicy.cil").is_file() || !sys.join("etc/selinux/plat_sepolicy.cil").is_file() {
-        sys.join("system/etc/selinux")
-    } else {
-        sys.join("etc/selinux")
-    };
-    let mut files = vec![sys_se.join("plat_sepolicy.cil"), Layout::tree(&l.build("vendor")).join("etc/selinux/plat_pub_versioned.cil")];
-    let m = sys_se.join(format!("mapping/{ver}.cil"));
-    if m.is_file() {
-        files.push(m);
-    }
-    let own = |p: &str, t: &Path| -> Option<PathBuf> {
-        let f = t.join(format!("etc/selinux/{p}_sepolicy.cil"));
-        if f.is_file() {
-            return Some(f);
-        }
-        let legacy = t.join("etc/selinux/nonplat_sepolicy.cil");
-        (p == "vendor" && legacy.is_file()).then_some(legacy)
-    };
-    // created partitions hold system-side policy like copied ones
-    let system_side: Vec<String> = inp.copy.iter().chain(&inp.create).cloned().collect();
-    for p in ordered(&system_side) {
-        let t = Layout::tree(&l.build(&p));
-        if let Some(f) = own(&p, &t) {
-            files.push(f);
-        }
-        let f = t.join(format!("etc/selinux/mapping/{ver}.cil"));
-        if f.is_file() {
-            files.push(f);
-        }
-    }
-    for p in ordered(&inp.use_) {
-        if let Some(f) = own(&p, &Layout::tree(&l.build(&p))) {
-            files.push(f);
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    files.retain(|f| seen.insert(f.clone()));
-    let dir = logs.join("selinux");
-    io(&dir, std::fs::create_dir_all(&dir))?;
-    for (i, f) in files.iter().enumerate() {
-        if f.is_file() {
-            let name = format!("{}_{}", i + 1, f.file_name().unwrap().to_string_lossy());
-            io(f, std::fs::copy(f, dir.join(name)))?;
-        }
-    }
-    let Some(secilc) = secilc else {
-        return Ok(Some("secilc not found on PATH; SELinux policy not checked".into()));
-    };
-    let missing: Vec<_> = files.iter().filter(|f| !f.is_file()).collect();
-    if !missing.is_empty() {
-        return Ok(Some(format!("SELinux policy not checked; files missing: {missing:?}")));
-    }
-    let out = std::process::Command::new(secilc)
-        .args(&files)
-        .args(["-m", "-M", "true", "-G", "-N", "-c", "30", "-o", "/dev/null", "-v"])
-        .output()
-        .map_err(|err| PError::Io { path: secilc.to_path_buf(), err })?;
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    io(&dir, std::fs::write(dir.join("secilc.log"), &text))?;
-    if !out.status.success() {
-        let tail: Vec<&str> = text.lines().rev().take(15).collect();
-        return Err(PError::Selinux(tail.into_iter().rev().collect::<Vec<_>>().join("\n")));
-    }
-    Ok(None)
 }
 
 /// Bytes of a workspace's files plus 4096 per directory (like `du -sb`).
@@ -193,7 +95,11 @@ pub fn build_images(r: &Recipe, inp: &Inputs, l: &Layout, out: &Path) -> PResult
     for p in ordered(&all) {
         let img = out.join(format!("{p}.img"));
         let mut ws = Workspace::open(&l.build(&p))?;
-        let fixed = fixed_size(r, &p)?;
+        // verity data goes behind the file system
+        let fixed = match fixed_size(r, &p)? {
+            Some(n) => Some(n.checked_sub(crate::avb::reserve(r, n)).ok_or_else(|| too_big(&p, crate::avb::reserve(r, n), n))? / 4096 * 4096),
+            None => None,
+        };
         if use_erofs(r, &p) {
             build_erofs(&mut ws, &img, true)?;
             // LP partition sizes are 512-byte sectors; pad to a whole block.

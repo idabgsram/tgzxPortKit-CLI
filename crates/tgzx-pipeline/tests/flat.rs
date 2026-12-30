@@ -6,7 +6,6 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use common::*;
-use tgzx_pipeline::images::selinux_check;
 use tgzx_pipeline::make::{make, MakeOptions};
 use tgzx_pipeline::recipe::read_image_file;
 use tgzx_pipeline::release::{flat_updater_script, rebuild_from_ota, write_block_ota, FlatScript, NewData};
@@ -165,6 +164,8 @@ fn opts(t: &Path, res: PathBuf, build_type: &str) -> MakeOptions {
         tools: t.join("tools"),
         keep_work: false,
         tbp_key: None,
+        avb_key: None,
+        ota_key: None,
         adb_keys: None,
         reodex: None,
     }
@@ -289,46 +290,6 @@ fn flat_script_writes_raw_files_after_the_partitions() {
     assert!(!s.contains("ro.product.model"), "no model check without models: {s}");
 }
 
-/// A fake `secilc` that records its arguments.
-#[cfg(unix)]
-fn fake_secilc(dir: &Path) -> PathBuf {
-    let p = dir.join("secilc");
-    write(&p, &format!("#!/bin/sh\necho \"$@\" > {}/args.txt\n", dir.display()));
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    p
-}
-
-#[cfg(unix)]
-#[test]
-fn selinux_check_reads_the_legacy_layout() {
-    let t = tempfile::tempdir().unwrap();
-    let l = Layout::new(&t.path().join("build"));
-    let sys = Layout::tree(&l.build("system"));
-    let ven = Layout::tree(&l.build("vendor"));
-    for f in ["etc/selinux/plat_sepolicy.cil", "etc/selinux/mapping/27.0.cil"] {
-        write(&sys.join(f), "x");
-    }
-    write(&ven.join("etc/selinux/plat_pub_versioned.cil"), "x");
-    write(&ven.join("etc/selinux/nonplat_sepolicy.cil"), "x");
-    write(&ven.join("etc/selinux/plat_sepolicy_vers.txt"), "27.0\n");
-    let inp = Inputs { copy: vec!["system".into()], use_: vec!["vendor".into()], ..Default::default() };
-    let tools = t.path().join("tools");
-    let secilc = fake_secilc(&tools);
-    let w = selinux_check(&inp, &l, &t.path().join("logs"), Some(&secilc)).unwrap();
-    assert!(w.is_none(), "{w:?}");
-    let args = std::fs::read_to_string(tools.join("args.txt")).unwrap();
-    let files: Vec<&str> = args.split_whitespace().take_while(|a| !a.starts_with('-')).collect();
-    let want = [
-        sys.join("etc/selinux/plat_sepolicy.cil"),
-        ven.join("etc/selinux/plat_pub_versioned.cil"),
-        sys.join("etc/selinux/mapping/27.0.cil"),
-        ven.join("etc/selinux/nonplat_sepolicy.cil"),
-    ];
-    let want: Vec<String> = want.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-    assert_eq!(files, want.iter().map(String::as_str).collect::<Vec<_>>());
-}
-
 #[test]
 fn boot_image_gets_the_kernel_cmdline_and_ramdisk_edits() {
     let t = tempfile::tempdir().unwrap();
@@ -404,7 +365,7 @@ fn zips_carry_no_zip64_fields_for_small_files() {
     write(&d.join("META-INF/com/google/android/updater-script"), "ui_print(\"x\");");
     write(&d.join("system.new.dat.br"), "data");
     let z = t.path().join("out.zip");
-    tgzx_pipeline::release::zip_dir(&d, &z).unwrap();
+    tgzx_pipeline::release::zip_dir(&d, &z, None).unwrap();
     let b = std::fs::read(&z).unwrap();
     let mut i = 0;
     let mut n = 0;

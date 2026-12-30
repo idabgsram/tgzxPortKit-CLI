@@ -36,6 +36,12 @@ pub struct OtaZipArgs {
     /// Key for tbp (default: $TGZX_TBP_KEY, else ~/.config/tgzx/tbp.key)
     #[arg(long)]
     tbp_key: Option<PathBuf>,
+    /// Key that signs the zip for the recovery's signature check: an RSA key (PEM or .pk8, with
+    /// NAME.x509.pem next to it), `testkey` (Android's public one) or `none` (default:
+    /// $TGZX_OTA_KEY, else ~/.config/tgzx/ota.pem when it exists, else testkey; create your
+    /// own with `tgzx key ota-init`)
+    #[arg(long, value_name = "KEY")]
+    ota_key: Option<String>,
 }
 
 pub fn run(a: OtaZipArgs, json_out: bool) -> Result<()> {
@@ -68,6 +74,8 @@ pub fn run(a: OtaZipArgs, json_out: bool) -> Result<()> {
         }
         parts.push((n.to_string(), PathBuf::from(img)));
     }
+    let ota_key = crate::key::ota_key(a.ota_key)?;
+    let signed = ota_key.as_ref().map(|k| k.name());
     let key = a.tbp_key.or_else(default_tbp_key_path);
     let format = a.format.as_deref().or(cfg.get("DEVICE_RELEASE_NEW_DATA_FORMAT").map(String::as_str));
     let fmt = parse_new_data_format(format, key.as_deref())?;
@@ -82,6 +90,7 @@ pub fn run(a: OtaZipArgs, json_out: bool) -> Result<()> {
         parts,
         fmt: fmt.clone(),
         updater,
+        ota_key,
     };
     let stage = a.out.with_extension("stage");
     partial_zip(&o, &a.out, &stage)?;
@@ -94,10 +103,13 @@ pub fn run(a: OtaZipArgs, json_out: bool) -> Result<()> {
         let slot_json = if slot == TargetSlot::Auto { "auto" } else { slot.suffix() };
         println!(
             "{}",
-            serde_json::json!({ "zip": a.out, "bytes": size, "partitions": names, "slot": slot_json, "new_data": nd })
+            serde_json::json!({ "zip": a.out, "bytes": size, "partitions": names, "slot": slot_json, "new_data": nd, "ota_key": signed })
         );
     } else {
         println!("{}: {} bytes, writes {}{target} ({nd})", a.out.display(), size, names.join(", "));
+        if let Some(k) = signed {
+            println!("signed with key {k}");
+        }
     }
     Ok(())
 }

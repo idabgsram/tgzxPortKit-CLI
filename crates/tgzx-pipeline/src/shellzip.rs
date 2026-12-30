@@ -307,7 +307,7 @@ pub fn shell_zip(r: &Recipe, images: &BTreeMap<String, PathBuf>, out: &Path, o: 
     let us = meta.join("updater-script");
     io(&us, std::fs::write(&us, "# the installer is the shell script update-binary\n"))?;
     let zip = out.join(format!("{}_shell.zip", o.project));
-    zip_dir(&stage, &zip)?;
+    zip_dir(&stage, &zip, o.ota_key.as_ref())?;
     io(&stage, std::fs::remove_dir_all(&stage))?;
     Ok(zip)
 }

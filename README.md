@@ -262,6 +262,114 @@ Other useful options: `--tools <dir>` to add a tools folder of your own (searche
 the cache folder), `--tbp-key <file>` to use another key, `--json` for output a script can
 read.
 
+### The SELinux policy check
+
+Before `make` builds the images, it checks the SELinux policy of the finished ROM. Android
+puts this policy together at every boot from files of the system, the product and the vendor
+partition. When a recipe mixes a system with the vendor of another phone, these files may
+not fit together, and the phone then does not boot at all.
+
+`make` reads the same files in the same order as the ROM's own Android version does (8 and
+newer), and checks them the way Android's own policy compiler does. It needs no other
+program. If something is wrong, the build stops and shows the file and the line:
+
+```
+SELinux: /vendor/etc/selinux/vendor_sepolicy.cil:12627: typeattributeset: unknown type hal_example_server
+```
+
+The files it read and the full result are in `work/logs/<rom>_<device>/selinux/`. You can
+also check policy files by hand. Give them in the order Android reads them:
+
+```sh
+tgzx utils sepolicy --sdk 34 plat_sepolicy.cil 34.0.cil plat_pub_versioned.cil vendor_sepolicy.cil
+```
+
+`--sdk` is the Android version of the ROM (34 is Android 14; `36.1` is a quarterly release).
+The rules are not the same in every version: a policy that Android 16 accepts can stop Android 13.
+
+The check only tells you that the policy loads. It does not tell you whether an app or a
+service has every permission it needs.
+
+### Verified boot (optional)
+
+Most ported ROMs ask you to switch verification off (`--disable-verity
+--disable-verification`). You do not have to. `make` can add the data Android needs to check
+the partitions while it runs (**dm-verity**, with error correction) and sign new **vbmeta**
+images that belong to your build.
+
+First make your own key, once:
+
+```sh
+tgzx key avb-init
+```
+
+It is stored in `~/.config/tgzx/avb.pem`. Keep it private and keep a backup. Then add this to
+the device `config`:
+
+| Setting | What it does |
+| --- | --- |
+| `DEVICE_AVB=true` | sign the build |
+| `DEVICE_AVB_VBMETA=vbmeta,vbmeta_system,vbmeta_vendor` | the vbmeta images of the phone's **stock** firmware, from the recipe's `images/` folder or its firmware file. Name all the phone has. They are the pattern for the new ones |
+| `DEVICE_AVB_IMAGES=boot,vendor_boot` | images you flash that are not the phone's own, for example a boot image with your kernel. Leave it out if you did not change any |
+| `DEVICE_AVB_FEC=false` | leave out the error correction data (about 1 % of the size) |
+
+The new vbmeta images are in the `images/` folder of the output, and in the flashable zip. Flash all
+of them together with the ROM, without the `--disable-...` options.
+
+Good to know:
+
+- **The bootloader must still be unlocked.** It does not know your key, so it shows its usual
+  warning at every start. Some bootloaders accept your key: the public part is `avb_pkmd.bin`
+  in the output (`fastboot flash avb_custom_key avb_pkmd.bin`). Never lock the bootloader of a
+  phone with a changed ROM unless you are sure that this works on that phone: it can stop
+  starting for good.
+- Android only checks partitions that have the `avb` flag in the `fstab`, both in the vendor
+  partition and in the ramdisk of `vendor_boot` (or `boot`). Many recipes remove it. `make` warns
+  you about the one in the vendor partition.
+- A checked partition cannot be changed on the phone. For a debug build that you want to edit
+  on the phone, leave `DEVICE_AVB` off.
+- Post-build scripts must not change the images any more; `make` stops if one does.
+
+To look at a vbmeta image or check a set of images:
+
+```sh
+tgzx utils avb-info vbmeta.img
+tgzx utils avb-verify vbmeta=vbmeta.img vbmeta_system=vbmeta_system.img system=system.img
+```
+
+### Signed zips
+
+Every flashable zip gets a signature, so you can leave "zip signature verification" on in the
+recovery. You do not have to set up anything: the zip is signed with Android's public **test
+key**, which many custom recoveries trust.
+
+Everybody has the test key. It shows that the zip arrived complete, not that it came from you.
+For that, make your own key:
+
+```sh
+tgzx key ota-init
+```
+
+From then on your zips are signed with `~/.config/tgzx/ota.pem`. Keep it private and keep a
+backup. A recovery only accepts these zips if it knows your certificate, `ota.x509.pem`: it
+must be in the recovery's `/system/etc/security/otacerts.zip`, which is part of the recovery
+image. With any other recovery, switch the signature check off, or build with the test key.
+
+`--ota-key` (or `$TGZX_OTA_KEY`) chooses for one build: `testkey`, `none`, or the path of a key
+with its certificate next to it (`my.pk8` and `my.x509.pem`). `tgzx key ota-show` says which key
+is used.
+
+To check a zip, or sign one you already have:
+
+```sh
+tgzx utils zip-verify rom.zip
+tgzx utils zip-verify rom.zip --cert ota.x509.pem
+tgzx utils zip-sign rom.zip
+```
+
+This signature is for the recovery only. The one the phone checks at every start is described
+in "Verified boot" above.
+
 ### Faster first boot: reodex (optional)
 
 A ROM comes with its Java code already compiled for the phone: a **boot image**
@@ -469,6 +577,11 @@ Small tools for working with images by hand:
 | `simg2img` / `img2simg` | turns a sparse image into a raw one, and back |
 | `convert` | converts an image between ext4 and EROFS |
 | `ls` / `cat` | lists a folder of an image / prints one file of it |
+| `sepolicy` | checks SELinux policy files (`.cil`) together, like the phone does at boot |
+| `avb-info` | shows the verified boot data of a vbmeta or partition image |
+| `avb-verify` | checks signed vbmeta images and the partition images they describe |
+| `zip-sign` | signs a flashable zip for the recovery's signature check |
+| `zip-verify` | checks the signature of a flashable zip |
 | `unpack` / `repack` | unpacks an ext4 or EROFS image into a workspace folder, and builds an image from it again |
 
 Run `tgzx utils <command> --help` for the options.
