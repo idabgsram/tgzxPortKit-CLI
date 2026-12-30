@@ -2752,7 +2752,9 @@ dependencies = [
  "tempfile",
  "tgzx-fs",
  "tgzx-pipeline",
+ "tgzx-sepolicy",
  "tgzx-sh",
+ "tgzx-sign",
  "tgzx-workspace",
  "ureq",
  "zip",
@@ -2800,11 +2802,17 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tgzx-fs",
+ "tgzx-sepolicy",
  "tgzx-sh",
+ "tgzx-sign",
  "tgzx-workspace",
  "thiserror",
  "zip",
 ]
+
+[[package]]
+name = "tgzx-sepolicy"
+version = "0.1.0"
 
 [[package]]
 name = "tgzx-sh"
@@ -2838,6 +2846,7 @@ dependencies = [
  "rcgen",
  "rsa",
  "serde",
+ "sha1",
  "sha2 0.10.9",
  "spki",
  "tempfile",

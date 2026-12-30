@@ -1,0 +1,7 @@
+(typeattribute domain_31_0)
+(typeattribute adbd_31_0)
+(typeattribute sysfs_31_0)
+(expandtypeattribute (adbd_31_0) true)
+(typeattributeset domain_31_0 (domain))
+(typeattributeset adbd_31_0 (adbd))
+(typeattributeset sysfs_31_0 (sysfs))
